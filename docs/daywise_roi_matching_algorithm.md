@@ -51,9 +51,12 @@ unreadable, incompatible, or failed red-image/registration/QC inputs fall back i
 order from local to affine to legacy; unexpected programming errors still surface.
 The selected stage and machine-readable reason are recorded in
 `pairwise_registration_qc.csv` and `pairwise_registration_identity_conflicts.csv`.
-Tracks with a fallback edge are marked `review_required`, except when the only reason
-is `local_field_has_no_meaningful_image_gain`: the affine transform passed QC and the
-local field simply did not improve on it. The reason is still recorded on the edge.
+
+Rejecting a refined stage does not by itself mark tracks for review, because the stage
+used instead passed its checks. `contains_transform_fallback_edge` and `review_required`
+are set only when a track uses a `translation_only` transform, meaning no affine could
+be fitted. The rejection reason is still recorded on each edge.
+
 Selected image transforms are stored under `registration_transforms/`. Registration
 mode, smoothing, red-image hashes, and the image-registration algorithm version
 participate in the run fingerprint, so stale image-registration outputs cannot be

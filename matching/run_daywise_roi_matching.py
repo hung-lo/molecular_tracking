@@ -55,7 +55,6 @@ from image_registration import (
 )
 from daywise_roi_matcher_qc_plots import DaywiseQCPlotConfig, generate_matching_qc
 from roi_track_graph import (
-    LOCAL_FIELD_NO_GAIN_REASON,
     build_cycle_consistency_tables,
     build_track_length_summary_table,
     build_tracks_from_pair_tables,
@@ -412,7 +411,7 @@ def _match_pair_task(task):
                                                                     **correspondence_changes(legacy.balanced_matches,local_result.balanced_matches)}
                                                         local_reasons = guard_reasons(local_qc,baseline)
                                                         if local_qc["heldout_ncc"] < affine_qc["heldout_ncc"]+.005:
-                                                            local_reasons.append(LOCAL_FIELD_NO_GAIN_REASON)
+                                                            local_reasons.append("local_field_has_no_meaningful_image_gain")
                                                     except expected_registration_errors:
                                                         bundle["qc"]["image_affine_local"] = _registration_failure_qc(
                                                             "image_affine_local", "local_qc_error")

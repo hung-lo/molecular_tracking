@@ -10,9 +10,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-# Recorded when the image-affine transform passed QC and the optional local field
-# did not improve on it. On its own this is not a reason to review a track.
-LOCAL_FIELD_NO_GAIN_REASON = "local_field_has_no_meaningful_image_gain"
+# Used by the affine matcher only when it cannot fit an affine transform.
+WEAK_TRANSFORM_METHOD = "translation_only"
 
 TRACK_LENGTH_SUMMARY_COLUMNS = ["match_policy", "n_days_present", "missing_internal_days", "n_tracks"]
 TRACK_CYCLE_SUMMARY_COLUMNS = [
@@ -107,12 +106,6 @@ def _occupied_day_indices(track: dict[str, object], day_names: list[str]) -> lis
     ]
 
 
-def _is_transform_fallback(reason: object) -> bool:
-    """Whether a recorded fallback reason means the pair transform needs review."""
-
-    return pd.notna(reason) and str(reason).strip() not in {"", LOCAL_FIELD_NO_GAIN_REASON}
-
-
 def _summarize_track(track: dict[str, object], day_names: list[str]) -> None:
     """Refresh derived track fields in place."""
 
@@ -149,8 +142,10 @@ def _summarize_track(track: dict[str, object], day_names: list[str]) -> None:
     track["contains_balanced_only_edge"] = bool(
         any((not bool(row.get("high_rule", False))) and bool(row.get("balanced_rule", False)) for row in edge_rows)
     )
+    # Judge the transform that was used. A fallback reason alone only says that a more
+    # refined registration stage was rejected in favor of one that passed.
     track["contains_transform_fallback_edge"] = bool(
-        any(_is_transform_fallback(row.get("transform_fallback_reason", pd.NA)) for row in edge_rows)
+        any(row.get("transform_method") == WEAK_TRANSFORM_METHOD for row in edge_rows)
     )
     track["review_required"] = bool(
         track["used_gap_bridge"] or track["contains_transform_fallback_edge"]

@@ -874,9 +874,12 @@ def _merge_agreement_into_table(
     table: pd.DataFrame,
     metadata: pd.DataFrame,
 ) -> pd.DataFrame:
-    if table.empty:
-        return table
     clean = table.drop(columns=AGREEMENT_COLUMNS, errors="ignore")
+    if table.empty:
+        # Nothing to merge, but keep the same columns as a table with rows.
+        if {"track_uid", "cluster_id", "roi_id"}.isdisjoint(clean.columns):
+            return table
+        return clean.reindex(columns=[*clean.columns, *AGREEMENT_COLUMNS])
     agreement_only = metadata.loc[:, ["track_uid", *AGREEMENT_COLUMNS]]
     if "track_uid" in clean.columns:
         return clean.merge(agreement_only, on="track_uid", how="left", validate="many_to_one")
@@ -898,8 +901,6 @@ def annotate_extraction_outputs(extraction_dir: Path, tracks_path: Path) -> dict
     annotated_files: list[str] = []
     for csv_path in sorted(extraction_dir.glob("*.csv")):
         table = _read_csv(csv_path)
-        if table.empty:
-            continue
         annotated = _merge_agreement_into_table(table, metadata)
         if annotated is table or not any(
             column in annotated.columns for column in AGREEMENT_COLUMNS

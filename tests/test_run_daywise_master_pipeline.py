@@ -692,3 +692,47 @@ def test_run_manifest_start_time_precedes_the_work(tmp_path: Path) -> None:
     started = datetime.fromisoformat(run_manifest["run_started_local"])
     first_output = (run_dir / "matching" / "session_manifest_resolved.csv").stat().st_mtime
     assert started.timestamp() <= first_output
+
+
+def test_empty_extraction_tables_keep_the_agreement_columns(tmp_path: Path) -> None:
+    tracks = pd.DataFrame({
+        "track_uid": ["s0:1"], "cluster_id": [1], "track_match_source": ["consensus"],
+        "n_accepted_graph_edges": [2], "n_consensus_edges": [2], "n_graph_only_edges": [0],
+        "consensus_edge_fraction": [1.0], "has_graph_only_edge": [False],
+    })
+    tracks_path = tmp_path / "tracks_graph.csv"
+    tracks.to_csv(tracks_path, index=False)
+    extraction = tmp_path / "extraction"
+    extraction.mkdir()
+    for key, value in (("track_uid", "s0:1"), ("cluster_id", 1), ("roi_id", 1)):
+        table = pd.DataFrame({key: [value], "green": [5.0]})
+        table.to_csv(extraction / f"{key}_filled.csv", index=False)
+        table.head(0).to_csv(extraction / f"{key}_empty.csv", index=False)
+    (extraction / "unkeyed_empty.csv").write_text("session_id,green\n", encoding="utf-8")
+    (extraction / "headerless.csv").write_text("\n", encoding="utf-8")
+
+    master.annotate_extraction_outputs(extraction, tracks_path)
+
+    for key in ("track_uid", "cluster_id", "roi_id"):
+        filled = pd.read_csv(extraction / f"{key}_filled.csv")
+        empty = pd.read_csv(extraction / f"{key}_empty.csv")
+        assert filled["track_match_source"].tolist() == ["consensus"]
+        assert empty.empty
+        assert empty.columns.tolist() == filled.columns.tolist() == [key, "green", *master.AGREEMENT_COLUMNS]
+    assert (extraction / "unkeyed_empty.csv").read_text(encoding="utf-8") == "session_id,green\n"
+    assert (extraction / "headerless.csv").read_text(encoding="utf-8") == "\n"
+
+
+def test_empty_strict_cohort_is_reported_with_full_table_headers(tmp_path: Path) -> None:
+    # 25 ROIs are too few seeds for an affine fit, so every track needs review.
+    run_dir = master.run_master_pipeline(_synthetic_master_config(tmp_path))
+    extraction = run_dir / "extraction"
+
+    assert len(pd.read_csv(extraction / "primary_final_tracks.csv")) == 25
+    assert pd.read_csv(extraction / "primary_final_strict_tracks.csv").empty
+    metrics = pd.read_csv(extraction / "matched_roi_metrics_primary_final.csv")
+    strict_metrics = pd.read_csv(extraction / "matched_roi_metrics_primary_final_strict.csv")
+    assert strict_metrics.empty
+    assert strict_metrics.columns.tolist() == metrics.columns.tolist()
+    summary = next(extraction.glob("SUMMARY*.md")).read_text(encoding="utf-8")
+    assert "primary_final_strict (not review_required): `0`" in summary

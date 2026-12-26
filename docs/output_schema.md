@@ -33,7 +33,7 @@ Empty files keep the same headers as populated files.
 - `matched_roi_day_table_all.csv`: every observed longitudinal ROI/session row.
 - `matched_roi_day_table_complete.csv`: only tracks observed in every required session.
 - `primary_final_tracks.csv` and `matched_roi_metrics_primary_final.csv`: default post-cycle-QC biological population.
-- `primary_final_strict_tracks.csv`: `primary_final` excluding `review_required` tracks.
+- `primary_final_strict_tracks.csv`: `primary_final` excluding `review_required` tracks. It can be empty, with headers only: complete tracks cross every pair of neighboring sessions, so one `translation_only` pair sends all of them to review.
 - `policy_status.csv`: requested/not-requested and evaluated track counts for each policy.
 - `matched_roi_metrics_with_session_normalized_residuals_all_observed.csv`: canonical fit residuals for complete and partial observations.
 - `matched_daywise_green_red_linear_fit_summary_complete_track_sensitivity.csv`: legacy complete-track-only fit for sensitivity analysis.

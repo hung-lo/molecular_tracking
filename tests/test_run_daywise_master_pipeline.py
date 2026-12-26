@@ -403,7 +403,7 @@ def test_master_pipeline_passes_same_effective_manifest_to_matching_and_extracti
         seen["matching_manifest"] = kwargs["manifest_path"]
         return Path(kwargs["output_dir"])
 
-    def fake_extraction(config: object) -> Path:
+    def fake_extraction(config: object, *, workers: int) -> Path:
         seen["extraction_manifest"] = getattr(config, "manifest")
         return tmp_path / "temporary_extraction"
 
@@ -422,7 +422,7 @@ def test_master_pipeline_passes_same_effective_manifest_to_matching_and_extracti
     monkeypatch.setattr(
         master,
         "annotate_extraction_outputs",
-        lambda _path, _tracks: {"n_consensus_tracks": 0, "n_graph_only_tracks": 0},
+        lambda _path, _tracks, *, workers: {"n_consensus_tracks": 0, "n_graph_only_tracks": 0},
     )
     monkeypatch.setattr(master, "plot_wrapped_daywise_linear_relationships", lambda **_kwargs: None)
 
@@ -474,7 +474,7 @@ def _run_mocked_master_for_ranked_views(
     def fake_matching(**kwargs: object) -> Path:
         return Path(kwargs["output_dir"])
 
-    def fake_extraction(_config: object) -> Path:
+    def fake_extraction(_config: object, *, workers: int) -> Path:
         return tmp_path / "temporary_extraction"
 
     def fake_ranked_views(**kwargs: object) -> Path:
@@ -497,7 +497,7 @@ def _run_mocked_master_for_ranked_views(
     monkeypatch.setattr(
         master,
         "annotate_extraction_outputs",
-        lambda _path, _tracks: {"n_consensus_tracks": 0, "n_graph_only_tracks": 0},
+        lambda _path, _tracks, *, workers: {"n_consensus_tracks": 0, "n_graph_only_tracks": 0},
     )
     monkeypatch.setattr(master, "plot_wrapped_daywise_linear_relationships", lambda **_kwargs: None)
     monkeypatch.setattr(master, "build_ranked_roi_views", fake_ranked_views)
@@ -529,6 +529,7 @@ def test_master_pipeline_integrates_ranked_roi_views_and_manifest(
         "top_n": 4,
         "directions": ("increasing", "decreasing"),
         "z_radius": 2,
+        "workers": 1,
     }
     manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
     assert manifest["config"]["render_z_radius"] == 2

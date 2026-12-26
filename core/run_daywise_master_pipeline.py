@@ -61,6 +61,7 @@ from analysis_paths import get_dataset_analysis_dir, resolve_dataset_dir
 from acquisition_settings_qc import acquisition_settings_qc, acquisition_settings_qc_table, write_acquisition_settings_qc_artifacts
 from project_cli import catalog_path, catalog_spacing, file_sha256, manifest_plan_path, ready_manifest_path, resolve_selection, selected_catalog_rows, selected_mouse_metadata
 from image_registration import DEFAULT_LOCAL_SMOOTHING_UM, DEFAULT_REGISTRATION_MODE, REGISTRATION_MODES
+from parallel_tasks import run_tasks
 from run_daywise_graph_matching import run_daywise_graph_matching
 from run_daywise_matched_roi_pipeline import (
     DaywiseMatchedPipelineConfig,
@@ -896,18 +897,27 @@ def _merge_agreement_into_table(
     return table
 
 
-def annotate_extraction_outputs(extraction_dir: Path, tracks_path: Path) -> dict[str, Any]:
+def _annotate_csv(task: tuple[Path, pd.DataFrame]) -> str | None:
+    """Add agreement columns to one CSV; return its name if it was rewritten."""
+
+    csv_path, metadata = task
+    table = _read_csv(csv_path)
+    annotated = _merge_agreement_into_table(table, metadata)
+    if annotated is table or not any(
+        column in annotated.columns for column in AGREEMENT_COLUMNS
+    ):
+        return None
+    annotated.to_csv(csv_path, index=False)
+    return csv_path.name
+
+
+def annotate_extraction_outputs(
+    extraction_dir: Path, tracks_path: Path, *, workers: int = 1
+) -> dict[str, Any]:
     metadata = _agreement_metadata(tracks_path)
-    annotated_files: list[str] = []
-    for csv_path in sorted(extraction_dir.glob("*.csv")):
-        table = _read_csv(csv_path)
-        annotated = _merge_agreement_into_table(table, metadata)
-        if annotated is table or not any(
-            column in annotated.columns for column in AGREEMENT_COLUMNS
-        ):
-            continue
-        annotated.to_csv(csv_path, index=False)
-        annotated_files.append(csv_path.name)
+    csv_paths = sorted(extraction_dir.glob("*.csv"))
+    names = run_tasks(_annotate_csv, [(path, metadata) for path in csv_paths], workers)
+    annotated_files = [name for name in names if name is not None]
 
     metadata.to_csv(extraction_dir / "graph_affine_agreement_track_metadata.csv", index=False)
     consensus_tracks = metadata.loc[metadata["track_match_source"].eq("consensus")]
@@ -1480,7 +1490,9 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         _log(start_seconds, f"Reusing existing extraction output: {extraction_dir}")
     else:
         _log(start_seconds, "Extracting graph-policy matched ROI intensities")
-        temporary_extraction_dir = run_daywise_matched_roi_pipeline(extraction_config)
+        temporary_extraction_dir = run_daywise_matched_roi_pipeline(
+            extraction_config, workers=int(config.pair_workers)
+        )
         extraction_dir = _relocate_extraction_output(
             Path(temporary_extraction_dir), extraction_dir
         )
@@ -1495,7 +1507,7 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
     annotation_stage_start = time.perf_counter()
     _log(start_seconds, "Propagating consensus and graph-only labels into extraction tables")
     extraction_annotation = annotate_extraction_outputs(
-        extraction_dir, match_dir / "tracks_graph.csv"
+        extraction_dir, match_dir / "tracks_graph.csv", workers=int(config.pair_workers)
     )
     _log_stage(
         start_seconds,
@@ -1538,6 +1550,7 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
             top_n=int(config.top_n),
             directions=("increasing", "decreasing"),
             z_radius=render_z_radius,
+            workers=int(config.pair_workers),
         )
         ranked_roi_batch_index = ranked_roi_views_dir / "ranked_roi_batch_index.csv"
         _log_stage(
@@ -1697,7 +1710,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--xy-um-per-px", type=float, default=None)
     parser.add_argument("--z-um-per-plane", type=float, default=None)
     parser.add_argument("--max-pair-gap", type=int, default=2)
-    parser.add_argument("--pair-workers", type=int, default=1)
+    parser.add_argument(
+        "--pair-workers",
+        type=int,
+        default=1,
+        help="Worker processes for matching, QC figures, extraction and ranked views (default: 1).",
+    )
     parser.add_argument("--registration-mode", choices=REGISTRATION_MODES, default=DEFAULT_REGISTRATION_MODE)
     parser.add_argument("--registration-smoothing-um", type=float, default=DEFAULT_LOCAL_SMOOTHING_UM)
     parser.add_argument("--green-dark", type=float, default=319.0)

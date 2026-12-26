@@ -407,10 +407,17 @@ def build_sparse_overlap_table(
 
     labels_a = aligned_a[positive].astype(np.int64, copy=False)
     labels_b = aligned_b[positive].astype(np.int64, copy=False)
-    pair_stack = np.ascontiguousarray(np.column_stack([labels_a, labels_b]))
-    unique_pairs, counts = np.unique(pair_stack, axis=0, return_counts=True)
-    pair_labels_a = unique_pairs[:, 0].astype(int)
-    pair_labels_b = unique_pairs[:, 1].astype(int)
+    # Encode each pair as one integer. Neighboring voxels usually share a pair, so
+    # counting whole runs leaves far fewer values to sort.
+    base = int(labels_b.max()) + 1
+    keys = labels_a * base + labels_b
+    run_starts = np.concatenate([[0], np.flatnonzero(keys[1:] != keys[:-1]) + 1])
+    run_lengths = np.diff(np.append(run_starts, len(keys)))
+    unique_keys, key_index = np.unique(keys[run_starts], return_inverse=True)
+    counts = np.zeros(len(unique_keys), dtype=np.int64)
+    np.add.at(counts, key_index, run_lengths)
+    pair_labels_a = (unique_keys // base).astype(int)
+    pair_labels_b = (unique_keys % base).astype(int)
 
     area_lookup_a = area_by_label_a.astype(float).to_dict()
     area_lookup_b = area_by_label_b.astype(float).to_dict()
@@ -748,6 +755,8 @@ def generate_candidate_pairs(
             continue
         candidate_keys.add((int(row.label_a), int(row.label_b)))
 
+    areas_a = features_a["area_voxels"].to_numpy(dtype=float)
+    areas_b = features_b["area_voxels"].to_numpy(dtype=float)
     rows: list[dict[str, Any]] = []
     for label_a, label_b in sorted(candidate_keys):
         index_a = label_to_index_a[label_a]
@@ -762,8 +771,8 @@ def generate_candidate_pairs(
             distance_um = float(np.linalg.norm((physical_a[index_a] - physical_b[index_b])))
             ambiguity = float(params.overlap_only_ambiguity)
         dice, iou = overlap_lookup.get((label_a, label_b), (0.0, 0.0))
-        area_a = float(features_a.at[label_a, "area_voxels"])
-        area_b = float(features_b.at[label_b, "area_voxels"])
+        area_a = float(areas_a[index_a])
+        area_b = float(areas_b[index_b])
         area_ratio = float(min(area_a, area_b) / max(area_a, area_b))
         spatial_term, ambiguity_term, score = _candidate_score(distance_um, ambiguity, dice, area_ratio, params)
         high_rule, balanced_rule = _candidate_rules(dice, distance_um, area_ratio, ambiguity)
@@ -832,19 +841,17 @@ def greedy_one_to_one(candidate_table: pd.DataFrame, rule_column: str) -> pd.Dat
 
     used_a: set[int] = set()
     used_b: set[int] = set()
-    accepted_rows: list[dict[str, Any]] = []
-    for row in table.itertuples(index=False):
-        label_a = int(row.label_a)
-        label_b = int(row.label_b)
+    accepted_positions: list[int] = []
+    for position, (label_a, label_b) in enumerate(zip(table["label_a"].tolist(), table["label_b"].tolist())):
         if label_a in used_a or label_b in used_b:
             continue
         used_a.add(label_a)
         used_b.add(label_b)
-        accepted_rows.append(row._asdict())
+        accepted_positions.append(position)
 
-    if not accepted_rows:
+    if not accepted_positions:
         return table.iloc[0:0].copy()
-    accepted = pd.DataFrame(accepted_rows)
+    accepted = table.iloc[accepted_positions].copy()
     accepted["assignment_policy"] = str(rule_column).removesuffix("_rule")
     return accepted.reset_index(drop=True)
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import datetime, timezone
 import argparse
-from concurrent.futures import ProcessPoolExecutor
 import json
 import platform
 import subprocess
@@ -55,6 +54,7 @@ from spatial_graph_matcher import (
     compare_balanced_and_graph_matches,
     refine_pair_with_spatial_graph,
 )
+from parallel_tasks import run_tasks
 from session_manifest import load_session_manifest
 
 GRAPH_PAIRWISE_SUMMARY_COLUMNS = PAIRWISE_SUMMARY_COLUMNS + [
@@ -470,27 +470,17 @@ def run_daywise_graph_matching(
         ))
 
     stage_start_seconds = time.perf_counter()
-    if pair_workers == 1:
-        completed_graph_pairs = map(_graph_pair_task, graph_tasks)
-        executor = None
-    else:
-        executor = ProcessPoolExecutor(max_workers=pair_workers)
-        completed_graph_pairs = executor.map(_graph_pair_task, graph_tasks)
     graph_results: list[GraphPairMatchResult] = []
     graph_pair_timings = []
-    try:
-        for graph_result, pair_elapsed_seconds in completed_graph_pairs:
-            graph_results.append(graph_result)
-            graph_pair_timings.append({
-                "day_a": str(graph_result.summary["day_a"]),
-                "day_b": str(graph_result.summary["day_b"]),
-                "pair_gap": int(graph_result.summary.get("pair_gap", 0)),
-                "elapsed_sec": float(pair_elapsed_seconds),
-                **(graph_result.timings_seconds or {}),
-            })
-    finally:
-        if executor is not None:
-            executor.shutdown()
+    for graph_result, pair_elapsed_seconds in run_tasks(_graph_pair_task, graph_tasks, pair_workers):
+        graph_results.append(graph_result)
+        graph_pair_timings.append({
+            "day_a": str(graph_result.summary["day_a"]),
+            "day_b": str(graph_result.summary["day_b"]),
+            "pair_gap": int(graph_result.summary.get("pair_gap", 0)),
+            "elapsed_sec": float(pair_elapsed_seconds),
+            **(graph_result.timings_seconds or {}),
+        })
     graph_pair_processing_seconds = time.perf_counter() - stage_start_seconds
 
     stage_start_seconds = time.perf_counter()
@@ -642,6 +632,7 @@ def run_daywise_graph_matching(
                     max_total_examples=int(qc_max_total_examples),
                     generate_visual_examples=True,
                     random_seed=int(qc_random_seed),
+                    workers=pair_workers,
                 )
             )
         except Exception as exc:
@@ -673,7 +664,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--xy-um-per-px", type=float, default=710.0 / 1024.0, help="XY pixel spacing in micrometers.")
     parser.add_argument("--z-um-per-plane", type=float, default=5.0, help="Z spacing in micrometers.")
     parser.add_argument("--max-pair-gap", type=int, default=2, help="Maximum allowed session gap for pairwise matching.")
-    parser.add_argument("--pair-workers", type=int, default=1, help="Independent session-pair worker processes (default: 1).")
+    parser.add_argument("--pair-workers", type=int, default=1, help="Worker processes for sessions, session pairs and QC figures (default: 1).")
     parser.add_argument("--registration-mode", choices=REGISTRATION_MODES, default=DEFAULT_REGISTRATION_MODE, help=f"Pair registration method (default: {DEFAULT_REGISTRATION_MODE}).")
     parser.add_argument("--registration-smoothing-um", type=float, default=DEFAULT_LOCAL_SMOOTHING_UM, help="Local registration smoothing scale in micrometers.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite an existing output directory.")

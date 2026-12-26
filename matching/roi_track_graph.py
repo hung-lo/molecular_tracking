@@ -238,7 +238,7 @@ def _build_edge_decision(
     day_b: str,
     label_a: int,
     label_b: int,
-    score_row: pd.Series,
+    score_row: dict[str, object],
     accepted: bool,
     rejection_reason: str | None,
 ) -> dict[str, object]:
@@ -310,7 +310,7 @@ def build_tracks_from_pair_tables(
                 ["score", "dice", "distance_um", "label_a", "label_b"],
                 ascending=[False, False, True, True, True],
             ).reset_index(drop=True)
-        for _, row in table.iterrows():
+        for row in table.to_dict("records"):
             node_a = (day_a, int(row["label_a"]))
             node_b = (day_b, int(row["label_b"]))
             edge_row = _build_edge_decision(

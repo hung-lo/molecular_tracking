@@ -13,12 +13,13 @@ import numpy as np
 import pandas as pd
 from scipy import ndimage as ndi
 from scipy.optimize import minimize
-from skimage.registration import optical_flow_tvl1, phase_cross_correlation
+from skimage.registration import phase_cross_correlation
 
 from affine_overlap_matcher import (
     AffineOverlapParams, VoxelSpacing, build_sparse_overlap_table,
     generate_candidate_pairs, greedy_one_to_one,
 )
+from registration_kernels import optical_flow_tvl1, warp_labels
 
 
 REGISTRATION_MODES = ("legacy", "image_affine", "image_affine_local")
@@ -120,6 +121,9 @@ def warp_volume(volume, transform, shape, *, step=(1, 1, 1), order=1):
         inverse = np.linalg.inv(matrix)
         return ndi.affine_transform(volume, inverse, -inverse @ (transform.offset / step),
                                     output_shape=shape, order=order, prefilter=False)
+    if order == 0 and np.all(step == 1) and np.issubdtype(volume.dtype, np.integer):
+        return warp_labels(volume, transform.matrix, transform.offset,
+                           transform.flow, transform.flow_step, shape)
     # Plane chunks bound memory for 41 x 768 x 1536 native stacks.
     result = np.empty(shape, dtype=volume.dtype)
     yx = np.indices(shape[1:], dtype=np.float32).reshape(2, -1).T
@@ -138,25 +142,30 @@ def correlation(a, b):
     return float(a @ b / denom) if denom > 1e-12 else float("nan")
 
 
-def prepare_images(red_a, red_b, spacing):
+def prepare_image(red, spacing):
     """Anti-alias to ~2.8 um XY and subtract a 11 um XY background."""
-    if (red_a.shape != red_b.shape or red_a.ndim != 3 or min(red_a.shape) < 9
-            or not np.isfinite(red_a).all() or not np.isfinite(red_b).all()):
+    if red.ndim != 3 or min(red.shape) < 9 or not np.isfinite(red).all():
         raise ValueError("Red volumes must have matching, finite 3D shapes (all axes >=9).")
     spacing = spacing.as_zyx_array()
     step = np.maximum(1, np.rint([1, 2.8 / spacing[1], 2.8 / spacing[2]])).astype(int)
-    images = []
-    for red in (red_a, red_b):
-        small = ndi.uniform_filter(red.astype(np.float32), size=tuple(step))[
-            ::step[0], ::step[1], ::step[2]]
-        if min(small.shape) < 9:
-            raise ValueError("Downsampled red volumes must have at least 9 samples on each axis.")
-        highpass = small - ndi.gaussian_filter(small, [0, 11 / (spacing[1]*step[1]),
-                                                       11 / (spacing[2]*step[2])])
-        if np.std(highpass) < 1e-6:
-            raise ValueError("Red volume has insufficient structural contrast.")
-        images.append(highpass)
-    return images[0], images[1], step
+    small = ndi.uniform_filter(red.astype(np.float32), size=tuple(step))[
+        ::step[0], ::step[1], ::step[2]]
+    if min(small.shape) < 9:
+        raise ValueError("Downsampled red volumes must have at least 9 samples on each axis.")
+    highpass = small - ndi.gaussian_filter(small, [0, 11 / (spacing[1]*step[1]),
+                                                   11 / (spacing[2]*step[2])])
+    if np.std(highpass) < 1e-6:
+        raise ValueError("Red volume has insufficient structural contrast.")
+    return highpass, step
+
+
+def prepare_images(red_a, red_b, spacing):
+    """Prepare both volumes of a pair; see ``prepare_image``."""
+    if red_a.shape != red_b.shape:
+        raise ValueError("Red volumes must have matching, finite 3D shapes (all axes >=9).")
+    image_a, step = prepare_image(red_a, spacing)
+    image_b, _ = prepare_image(red_b, spacing)
+    return image_a, image_b, step
 
 
 def fit_image_affine(a, b, initial, step):
@@ -212,7 +221,7 @@ def fit_smooth_field(a, b, affine, step, spacing, *, smoothing_um=15.0):
     bb = ndi.uniform_filter(warp_volume(b, affine, a.shape, step=step), size=tuple(extra))[slices]
     scale = lambda v: np.clip(v / max(np.percentile(np.abs(v), 99.5), 1e-6), -1, 2).astype(np.float32)
     flow = optical_flow_tvl1(scale(aa), scale(bb), attachment=8, tightness=.3,
-                            num_warp=7, num_iter=15, prefilter=True)
+                            num_warp=7, num_iter=15)
     flow_step = step * extra
     sigma = smoothing_um / (flow_step * spacing.as_zyx_array())
     flow = np.array([ndi.gaussian_filter(v, sigma) for v in flow])
@@ -254,8 +263,9 @@ def match_transformed_masks(mask_a, mask_b, features_a, features_b, transform, s
     """Reuse exact production gates and assignment; recompute overlap on A grid."""
     params = params or AffineOverlapParams()
     warped = warp_volume(mask_b, transform, mask_a.shape, order=0)
-    labels, counts = np.unique(warped, return_counts=True)
-    warped_areas = pd.Series(counts, index=labels)
+    counts = np.bincount(warped[warped > 0])
+    labels = np.flatnonzero(counts)
+    warped_areas = pd.Series(counts[labels], index=labels)
     overlap = build_sparse_overlap_table(mask_a, warped, np.zeros(3),
                                          features_a.area_voxels, warped_areas)
     candidates = generate_candidate_pairs(features_a, features_b, transform, np.zeros(3),

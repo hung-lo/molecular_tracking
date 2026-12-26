@@ -236,12 +236,14 @@ def extract_roi_mean_intensities(
 
     from scipy import ndimage
 
-    roi_ids = np.unique(mask_stack)
-    roi_ids = roi_ids[roi_ids > 0]
+    # ROIs cover a small part of the stack, so keep only their voxels.
+    inside_roi = np.asarray(mask_stack) > 0
+    labels = np.asarray(mask_stack)[inside_roi]
+    values = np.asarray(image_stack)[inside_roi]
+    roi_ids = np.unique(labels)
 
     if exclude_zero_pixels:
-        zero_hit_roi_ids = np.unique(mask_stack[np.asarray(image_stack) == 0])
-        zero_hit_roi_ids = zero_hit_roi_ids[zero_hit_roi_ids > 0]
+        zero_hit_roi_ids = np.unique(labels[values == 0])
         roi_ids = roi_ids[~np.isin(roi_ids, zero_hit_roi_ids)]
 
     if len(roi_ids) == 0:
@@ -249,8 +251,8 @@ def extract_roi_mean_intensities(
 
     mean_values = np.atleast_1d(
         ndimage.mean(
-            np.asarray(image_stack, dtype=float),
-            labels=mask_stack,
+            values.astype(float),
+            labels=labels,
             index=roi_ids,
         )
     )

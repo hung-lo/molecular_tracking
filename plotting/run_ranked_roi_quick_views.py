@@ -102,6 +102,7 @@ def build_ranked_roi_views(
     z_radius: int | None = None,
     output_dir: str | Path | None = None,
     ranking_population: str = "auto",
+    workers: int = 1,
 ) -> Path:
     """Rank current metrics and render each selected track with the existing viewer."""
     root = Path(run_dir).resolve()
@@ -373,6 +374,7 @@ def build_ranked_roi_views(
         session_table=render_manifest,
         feature_table=features,
         z_radius=render_z_radius,
+        workers=workers,
     )
     pd.DataFrame(index_rows).to_csv(output_root / "ranked_roi_batch_index.csv", index=False)
     profile.update(provenance)
@@ -404,6 +406,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--directions", default="increasing,decreasing")
     parser.add_argument("--render-z-radius", "--z-radius", dest="render_z_radius", type=int, default=0)
     parser.add_argument("--output-dir", default=None)
+    parser.add_argument("--workers", type=int, default=1, help="Worker processes for drawing figures (default: 1).")
     parser.add_argument(
         "--ranking-population",
         choices=["auto", "original_day0", "longest_supported_window"],
@@ -415,7 +418,7 @@ def main(argv: list[str] | None = None) -> None:
         args.run_dir, policy=args.policy, top_n=args.top_n,
         directions=tuple(part.strip() for part in args.directions.split(",") if part.strip()),
         render_z_radius=args.render_z_radius, output_dir=args.output_dir,
-        ranking_population=args.ranking_population,
+        ranking_population=args.ranking_population, workers=args.workers,
     )
     print(f"ranked_roi_output_dir={output}")
 

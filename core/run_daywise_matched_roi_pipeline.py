@@ -31,14 +31,18 @@ from roi_log_ratio_analysis import (
     apply_channel_dark_correction,
     compute_green_red_fit_residuals,
     compute_log_ratio_metrics,
-    extract_roi_mean_intensities,
     filter_complete_rois,
     summarize_daily_green_red_linear_fits_tolerant,
     summarize_residual_sign_changes,
     wide_table_from_long_table,
 )
 from session_manifest import SessionRecord, load_session_manifest, validate_manifest_for_intensity
-from session_population_normalization import extract_session_population, fit_session_population, summarize_signal_qc
+from session_population_normalization import (
+    extract_session_population,
+    fit_session_population,
+    measure_sessions,
+    summarize_signal_qc,
+)
 from longest_supported_window import select_longest_supported_window
 from trajectory_eligibility import TrajectoryEligibilityConfig, build_trajectory_eligibility, build_trajectory_matrices
 from match_policy_registry import DEFAULT_ANALYSIS_POLICIES, SUPPORTED_MATCH_POLICIES, resolve_requested_policies
@@ -239,17 +243,6 @@ def _elapsed_days_lookup(records: list[SessionRecord]) -> dict[str, int]:
     return {str(record.session_id): int((record.acquisition_date - start_date).days) for record in records}
 
 
-def _load_mask_stack(path: Path) -> np.ndarray:
-    try:
-        return np.asarray(tifffile.memmap(path))
-    except Exception:
-        return tifffile.imread(path)
-
-
-def _load_image_stack(path: Path) -> np.ndarray:
-    return tifffile.imread(path)
-
-
 def _load_match_dir(match_dir: Path) -> dict[str, Path]:
     required = {
         "session_manifest_resolved": match_dir / "session_manifest_resolved.csv",
@@ -270,34 +263,41 @@ def _load_match_dir(match_dir: Path) -> dict[str, Path]:
     return required
 
 
-def _policy_observation_lookup(
-    match_table: pd.DataFrame,
-    records: list[SessionRecord],
-    policy: str,
-) -> pd.DataFrame:
+def _track_lookup(tracks_table: pd.DataFrame, policy: str, records: list[SessionRecord]) -> pd.DataFrame:
+    """One row per track and session in which the track has an ROI."""
+
     elapsed_days_by_session = _elapsed_days_lookup(records)
+    sessions = [
+        (
+            tracks_table[column].tolist(),
+            {
+                "session_index": int(record.session_index),
+                "day": int(record.session_index),
+                "session_id": str(record.session_id),
+                "acquisition_date": record.acquisition_date.isoformat(),
+                "elapsed_days": int(elapsed_days_by_session[str(record.session_id)]),
+            },
+            bool(record.required),
+        )
+        for record in records
+        if (column := f"{record.session_id}_roi") in tracks_table
+    ]
     rows: list[dict[str, object]] = []
-    for _, track_row in match_table.iterrows():
-        cluster_id = int(track_row["cluster_id"])
-        track_uid = str(track_row["track_uid"])
-        for record in records:
-            label_value = track_row.get(f"{record.session_id}_roi", pd.NA)
-            if pd.isna(label_value):
+    for position, (cluster_id, track_uid) in enumerate(zip(tracks_table["cluster_id"], tracks_table["track_uid"])):
+        for labels, session_fields, required in sessions:
+            label = labels[position]
+            if pd.isna(label):
                 continue
             rows.append(
                 {
                     "match_policy": policy,
-                    "roi_id": cluster_id,
-                    "track_uid": track_uid,
-                    "cluster_id": cluster_id,
-                    "session_index": int(record.session_index),
-                    "day": int(record.session_index),
-                    "session_id": str(record.session_id),
-                    "acquisition_date": record.acquisition_date.isoformat(),
-                    "elapsed_days": int(elapsed_days_by_session[str(record.session_id)]),
-                    "mask_label": int(label_value),
-                    "session_roi_label": int(label_value),
-                    "required": bool(record.required),
+                    "roi_id": int(cluster_id),
+                    "track_uid": str(track_uid),
+                    "cluster_id": int(cluster_id),
+                    **session_fields,
+                    "mask_label": int(label),
+                    "session_roi_label": int(label),
+                    "required": required,
                 }
             )
     return pd.DataFrame(rows)
@@ -305,13 +305,12 @@ def _policy_observation_lookup(
 
 def _extract_policy_raw_table(
     *,
-    policy: str,
-    tracks_table: pd.DataFrame,
+    observation_lookup: pd.DataFrame,
     records: list[SessionRecord],
+    measurements: dict[str, dict[str, object]],
     green_dark: float,
     red_dark: float,
 ) -> pd.DataFrame:
-    observation_lookup = _policy_observation_lookup(tracks_table, records, policy)
     if observation_lookup.empty:
         return pd.DataFrame(
             columns=[
@@ -339,23 +338,13 @@ def _extract_policy_raw_table(
 
     rows: list[pd.DataFrame] = []
     for record in records:
-        mask_stack = _load_mask_stack(record.mask_path)
         session_observations = observation_lookup.loc[observation_lookup["session_id"] == record.session_id].copy()
         if session_observations.empty:
             continue
         for channel, dark_value in (("red", red_dark), ("green", green_dark)):
             image_path = record.red_image_path if channel == "red" else record.green_image_path
             assert image_path is not None
-            image_stack = _load_image_stack(image_path)
-            extracted_rows = extract_roi_mean_intensities(
-                image_stack=image_stack,
-                mask_stack=mask_stack,
-                exclude_zero_pixels=True,
-            )
-            extracted_table = pd.DataFrame(extracted_rows)
-            if extracted_table.empty:
-                extracted_table = pd.DataFrame(columns=["roi_id", "mean_intensity"])
-            extracted_table = extracted_table.rename(columns={"roi_id": "mask_label"})
+            extracted_table = measurements[str(record.session_id)][channel].rename(columns={"roi_id": "mask_label"})
             merged = session_observations.merge(
                 extracted_table,
                 on="mask_label",
@@ -378,35 +367,6 @@ def _extract_policy_raw_table(
             ascending=[True, True, True, True],
         ).reset_index(drop=True)
     return raw_table
-
-
-def _track_lookup(tracks_table: pd.DataFrame, policy: str, records: list[SessionRecord]) -> pd.DataFrame:
-    elapsed_days_by_session = _elapsed_days_lookup(records)
-    rows: list[dict[str, object]] = []
-    for _, track_row in tracks_table.iterrows():
-        cluster_id = int(track_row["cluster_id"])
-        track_uid = str(track_row["track_uid"])
-        for record in records:
-            label_value = track_row.get(f"{record.session_id}_roi", pd.NA)
-            if pd.isna(label_value):
-                continue
-            rows.append(
-                {
-                    "match_policy": policy,
-                    "roi_id": cluster_id,
-                    "track_uid": track_uid,
-                    "cluster_id": cluster_id,
-                    "session_index": int(record.session_index),
-                    "day": int(record.session_index),
-                    "session_id": str(record.session_id),
-                    "acquisition_date": record.acquisition_date.isoformat(),
-                    "elapsed_days": int(elapsed_days_by_session[str(record.session_id)]),
-                    "mask_label": int(label_value),
-                    "session_roi_label": int(label_value),
-                    "required": bool(record.required),
-                }
-            )
-    return pd.DataFrame(rows)
 
 
 def _build_roi_day_table(corrected_table: pd.DataFrame, track_lookup: pd.DataFrame) -> pd.DataFrame:
@@ -519,26 +479,33 @@ def _apply_geometry_qc(geometry_long: pd.DataFrame, qc_config: SegmentationQCCon
 
 def _track_geometry_summary(geometry_long: pd.DataFrame, qc_config: SegmentationQCConfig) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
-    for roi_id, group in geometry_long.groupby("roi_id", sort=True):
-        required_group = group.loc[group["required"].astype(bool)].copy()
-        n_required_sessions = int(required_group["session_id"].nunique())
-        status = str(group["segmentation_qc_status"].iloc[0])
+    required = geometry_long["required"].to_numpy(dtype=bool)
+    session_codes = pd.factorize(geometry_long["session_id"])[0]
+    statuses = geometry_long["segmentation_qc_status"].tolist()
+    touches_edge = (geometry_long["touches_xy_edge"].astype(bool) | geometry_long["touches_z_edge"].astype(bool)).to_numpy()
+    all_volumes = pd.to_numeric(geometry_long["volume_um3"], errors="coerce").to_numpy(dtype=float)
+    geometry_pass = (
+        geometry_long["geometry_qc_pass"].eq(True).to_numpy(dtype=bool, na_value=False)
+        if "geometry_qc_pass" in geometry_long else np.zeros(len(geometry_long), dtype=bool)
+    )
+    for roi_id, positions in sorted(geometry_long.groupby("roi_id").indices.items()):
+        required_positions = positions[required[positions]]
+        n_required_sessions = len(set(session_codes[required_positions].tolist()) - {-1})
+        status = str(statuses[positions[0]])
         if status == "not_configured":
             n_geometry_qc_pass = np.nan
             pass_fraction = np.nan
             segmentation_qc_pass_all_required_days = pd.NA
         else:
-            if not required_group.empty and "geometry_qc_pass" in required_group:
-                n_geometry_qc_pass = int(required_group["geometry_qc_pass"].eq(True).sum())
-            else:
-                n_geometry_qc_pass = 0
+            n_geometry_qc_pass = int(geometry_pass[required_positions].sum())
             pass_fraction = float(n_geometry_qc_pass / n_required_sessions) if n_required_sessions > 0 else np.nan
             if qc_config.mode == "fraction":
                 segmentation_qc_pass_all_required_days = bool(pass_fraction >= float(qc_config.min_segmentation_pass_fraction))
             else:
                 segmentation_qc_pass_all_required_days = bool(n_required_sessions > 0 and n_geometry_qc_pass == n_required_sessions)
-        n_edge_sessions = int((group["touches_xy_edge"].astype(bool) | group["touches_z_edge"].astype(bool)).sum())
-        volumes = pd.to_numeric(group["volume_um3"], errors="coerce").dropna()
+        n_edge_sessions = int(touches_edge[positions].sum())
+        volumes = all_volumes[positions]
+        volumes = volumes[~np.isnan(volumes)]
         max_volume_fold_change = float(volumes.max() / volumes.min()) if len(volumes) >= 2 and volumes.min() > 0 else np.nan
         rows.append(
             {
@@ -550,7 +517,7 @@ def _track_geometry_summary(geometry_long: pd.DataFrame, qc_config: Segmentation
                 "segmentation_qc_pass_all_required_days": segmentation_qc_pass_all_required_days,
                 "n_edge_sessions": n_edge_sessions,
                 "max_volume_fold_change": max_volume_fold_change,
-                "track_median_volume_um3": float(volumes.median()) if len(volumes) else np.nan,
+                "track_median_volume_um3": float(np.median(volumes)) if len(volumes) else np.nan,
                 "min_volume_um3": float(volumes.min()) if len(volumes) else np.nan,
                 "max_volume_um3": float(volumes.max()) if len(volumes) else np.nan,
             }
@@ -563,21 +530,12 @@ def _track_geometry_summary(geometry_long: pd.DataFrame, qc_config: Segmentation
 
 def _compute_centroid_steps(geometry_long: pd.DataFrame) -> pd.DataFrame:
     table = geometry_long.sort_values(["roi_id", "session_index"]).copy()
-    table["centroid_step_um_from_previous_observed_session"] = np.nan
-    for _, group in table.groupby("roi_id", sort=False):
-        previous = None
-        for index in group.index:
-            current = np.asarray(
-                [
-                    float(table.at[index, "centroid_z_um"]),
-                    float(table.at[index, "centroid_y_um"]),
-                    float(table.at[index, "centroid_x_um"]),
-                ],
-                dtype=float,
-            )
-            if previous is not None:
-                table.at[index, "centroid_step_um_from_previous_observed_session"] = float(np.linalg.norm(current - previous))
-            previous = current
+    centroids = table[["centroid_z_um", "centroid_y_um", "centroid_x_um"]].to_numpy(dtype=float)
+    roi_ids = table["roi_id"].to_numpy()
+    steps = np.full(len(table), np.nan)
+    for row in np.flatnonzero(roi_ids[1:] == roi_ids[:-1]) + 1:
+        steps[row] = np.linalg.norm(centroids[row] - centroids[row - 1])
+    table["centroid_step_um_from_previous_observed_session"] = steps
     return table
 
 
@@ -599,9 +557,10 @@ def _roi_presence_summary(roi_day_table: pd.DataFrame, required_days: list[int])
     total_required = int(len(required_days))
     day_positions = {day: position for position, day in enumerate(required_days)}
     rows: list[dict[str, object]] = []
-    for roi_id, group in valid_rows.groupby("roi_id", sort=True):
-        present_required_days = sorted({int(day) for day in group.loc[group["required"].astype(bool), "day"] if int(day) in day_positions})
-        present_set = set(present_required_days)
+    days = valid_rows["day"].astype(int).tolist()
+    is_required = valid_rows["required"].astype(bool).tolist()
+    for roi_id, positions in sorted(valid_rows.groupby("roi_id").indices.items()):
+        present_set = {days[row] for row in positions if is_required[row] and days[row] in day_positions}
         n_present = len(present_set)
         n_missing = total_required - n_present
         missing_internal = 0
@@ -650,14 +609,15 @@ def _policy_analysis(
     epsilon: float,
     required_days: list[int],
     qc_config: SegmentationQCConfig,
+    measurements: dict[str, dict[str, object]],
 ) -> dict[str, Any]:
     tracks_table = tracks_table.copy()
     tracks_table["roi_id"] = pd.to_numeric(tracks_table["cluster_id"], errors="raise").astype(int)
     track_lookup = _track_lookup(tracks_table, policy, records)
     raw_table = _extract_policy_raw_table(
-        policy=policy,
-        tracks_table=tracks_table,
+        observation_lookup=track_lookup,
         records=records,
+        measurements=measurements,
         green_dark=green_dark,
         red_dark=red_dark,
     )
@@ -1005,7 +965,9 @@ def _write_summary_markdown(
     (output_dir / "SUMMARY.md").write_text("\n".join(summary_lines), encoding="utf-8")
 
 
-def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig) -> Path:
+def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, workers: int = 1) -> Path:
+    """Run extraction; ``workers`` processes measure sessions and never change results."""
+
     pipeline_start_seconds = time.perf_counter()
     stage_durations_seconds: dict[str, float] = {}
     run_started_utc = datetime.now(timezone.utc).isoformat()
@@ -1065,8 +1027,10 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig) -> Pa
     qc_config = config.segmentation_qc()
     trajectory_config = config.trajectory_eligibility()
 
+    measurements = measure_sessions(manifest_records, workers)
     session_population = extract_session_population(
         required_manifest_records,
+        measurements=measurements,
         green_dark=config.green_dark,
         red_dark=config.red_dark,
         epsilon=config.epsilon,
@@ -1090,6 +1054,7 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig) -> Pa
             epsilon=config.epsilon,
             required_days=required_days,
             qc_config=qc_config,
+            measurements=measurements,
         )
         policy_results[policy] = policy_result
         log_stage_end(

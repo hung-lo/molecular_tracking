@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import tifffile
 
+from parallel_tasks import run_tasks
 from roi_log_ratio_analysis import (
     compute_log_ratio_metrics,
     extract_roi_mean_intensities,
@@ -50,23 +51,47 @@ def flag_fit_population_artifacts(population: pd.DataFrame) -> pd.DataFrame:
     return output
 
 
-def extract_session_population(records, *, green_dark: float, red_dark: float, epsilon: float) -> pd.DataFrame:
+def _measure_session(record) -> dict[str, object]:
+    mask = tifffile.imread(record.mask_path)
+    return {"labels": np.unique(mask[mask > 0]).astype(int)} | {
+        channel: pd.DataFrame(
+            extract_roi_mean_intensities(tifffile.imread(path), mask, exclude_zero_pixels=True),
+            columns=["roi_id", "mean_intensity"],
+        )
+        for channel, path in (("red", record.red_image_path), ("green", record.green_image_path))
+    }
+
+
+def measure_sessions(records, workers: int = 1) -> dict[str, dict[str, object]]:
+    """Measure both channels of every session once, keyed by session ID.
+
+    Each value holds the mask ``labels`` and one ``roi_id``/``mean_intensity`` table
+    per channel, without ROIs that touch a zero-valued pixel.
+    """
+
+    records = list(records)
+    measured = run_tasks(_measure_session, records, workers)
+    return {str(record.session_id): result for record, result in zip(records, measured)}
+
+
+def extract_session_population(
+    records, *, green_dark: float, red_dark: float, epsilon: float, measurements=None,
+) -> pd.DataFrame:
     required = [record for record in records if record.required]
     start_date = min(record.acquisition_date for record in required)
+    if measurements is None:
+        measurements = measure_sessions(required)
     rows = []
     for record in required:
-        mask = tifffile.imread(record.mask_path)
-        labels = pd.DataFrame({"mask_label": np.unique(mask[mask > 0]).astype(int)})
+        measured = measurements[str(record.session_id)]
+        labels = pd.DataFrame({"mask_label": measured["labels"]})
         labels["session_index"] = int(record.session_index)
         labels["day"] = int(record.session_index)
         labels["session_id"] = str(record.session_id)
         labels["acquisition_date"] = record.acquisition_date.isoformat()
         labels["elapsed_days"] = int((record.acquisition_date - start_date).days)
-        for channel, path, dark in (
-            ("red", record.red_image_path, red_dark),
-            ("green", record.green_image_path, green_dark),
-        ):
-            extracted = pd.DataFrame(extract_roi_mean_intensities(tifffile.imread(path), mask, exclude_zero_pixels=True))
+        for channel, dark in (("red", red_dark), ("green", green_dark)):
+            extracted = measured[channel]
             if not extracted.empty:
                 extracted = extracted.rename(columns={"roi_id": "mask_label", "mean_intensity": f"{channel}_raw"})
                 labels = labels.merge(extracted[["mask_label", f"{channel}_raw"]], on="mask_label", how="left", validate="one_to_one")

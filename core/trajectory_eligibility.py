@@ -41,12 +41,22 @@ def build_trajectory_eligibility(
     ].copy()
     if "geometry_qc_pass" in usable_observations and not usable_observations["geometry_qc_pass"].isna().all():
         usable_observations = usable_observations.loc[usable_observations["geometry_qc_pass"].eq(True)]
+    # Row positions of each track, so no track has to scan the whole table.
+    observed_rows = observations.groupby(observations["track_uid"].astype(str).to_numpy()).indices
+    usable_rows = usable_observations.groupby(usable_observations["track_uid"].astype(str).to_numpy()).indices
+    observed_session = observations["session_index"].astype(int).to_numpy()
+    usable_session = usable_observations["session_index"].astype(int).to_numpy()
+    signal_valid = observations["ratio_qc_pass"].eq(True).to_numpy(dtype=bool, na_value=False)
+    usable_columns = {name: usable_observations[name] for name in ("session_index", "session_id", "elapsed_days")}
+    no_rows = np.empty(0, dtype=int)
     for _, track in tracks.iterrows():
         track_uid = str(track["track_uid"])
-        observed = observations.loc[observations["track_uid"].astype(str).eq(track_uid)]
-        usable = usable_observations.loc[usable_observations["track_uid"].astype(str).eq(track_uid)]
-        usable_indices = sorted(usable["session_index"].astype(int).unique())
-        present_indices = sorted(observed["session_index"].astype(int).unique())
+        observed = observed_rows.get(track_uid, no_rows)
+        usable = usable_rows.get(track_uid, no_rows)
+        usable = usable[np.argsort(usable_session[usable], kind="stable")]
+        usable_indices = sorted(set(usable_session[usable].tolist()))
+        present_indices = set(observed_session[observed].tolist())
+        n_signal_valid = int(signal_valid[observed].sum())
         n_required = len(session_ids)
         n_usable = len(usable_indices)
         internal_missing = 0
@@ -74,15 +84,19 @@ def build_trajectory_eligibility(
         has_cycle_conflict = pd.notna(track.get("has_cycle_conflict")) and bool(track.get("has_cycle_conflict"))
         if has_cycle_conflict:
             reasons.append("cycle_conflict")
-        first = usable.sort_values("session_index").iloc[0] if n_usable else None
-        last = usable.sort_values("session_index").iloc[-1] if n_usable else None
+        first = last = None
+        if n_usable:
+            first, last = (
+                {name: column.iat[row] for name, column in usable_columns.items()}
+                for row in (usable[0], usable[-1])
+            )
         rows.append({
             "match_policy": track.get("match_policy"), "roi_id": track.get("roi_id"),
             "track_uid": track_uid, "cluster_id": track.get("cluster_id"),
             "n_required_sessions": n_required, "n_track_labels_present": len(present_indices),
-            "n_signal_valid_sessions": int(observed["ratio_qc_pass"].eq(True).sum()),
+            "n_signal_valid_sessions": n_signal_valid,
             "n_usable_trajectory_sessions": n_usable,
-            "n_track_present_but_signal_invalid": len(present_indices) - int(observed["ratio_qc_pass"].eq(True).sum()),
+            "n_track_present_but_signal_invalid": len(present_indices) - n_signal_valid,
             "usable_session_fraction": fraction,
             "first_usable_session_index": first["session_index"] if first is not None else np.nan,
             "last_usable_session_index": last["session_index"] if last is not None else np.nan,

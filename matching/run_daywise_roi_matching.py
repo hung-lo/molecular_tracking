@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import hashlib
@@ -50,9 +50,10 @@ from image_registration import (
     identity_guard_reasons,
     image_quality,
     match_transformed_masks,
-    prepare_images,
+    prepare_image,
     restricted_transform,
 )
+from parallel_tasks import run_tasks
 from daywise_roi_matcher_qc_plots import DaywiseQCPlotConfig, generate_matching_qc
 from roi_track_graph import (
     build_cycle_consistency_tables,
@@ -186,6 +187,13 @@ def _optional_sha256_file(path: Path | None) -> str | None:
         return None
 
 
+def _hash_files(hash_file, paths, workers: int) -> list[str | None]:
+    """Hash several files at once; hashing releases the GIL, so threads are enough."""
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(executor.map(hash_file, paths))
+
+
 def _safe_package_version(package_name: str) -> str | None:
     """Return a package version or ``None`` when unavailable."""
 
@@ -315,10 +323,46 @@ def _record_registration_failure(bundle: dict[str, object], registration_mode: s
         bundle["conflicts"][stage] = pd.DataFrame()
 
 
+EXPECTED_REGISTRATION_ERRORS = (
+    OSError, tifffile.TiffFileError, ValueError, RuntimeError, FloatingPointError,
+)
+# Reported for a pair in this order when its two sessions fail for different reasons.
+RED_FAILURE_REASONS = (
+    "red_image_missing", "red_image_load_error", "red_grid_incompatible", "image_prepare_error",
+)
+
+
+def _prepare_red_image(red_path: Path | None, mask_shape: tuple[int, ...], spacing: VoxelSpacing):
+    """Return ``(image, step, None)`` for registration, or ``(None, None, failure reason)``."""
+
+    if red_path is None:
+        return None, None, "red_image_missing"
+    try:
+        red = tifffile.imread(red_path)
+    except EXPECTED_REGISTRATION_ERRORS:
+        return None, None, "red_image_load_error"
+    if red.shape != mask_shape:
+        return None, None, "red_grid_incompatible"
+    try:
+        return *prepare_image(red, spacing), None
+    except EXPECTED_REGISTRATION_ERRORS:
+        return None, None, "image_prepare_error"
+
+
+def _prepare_session_task(task):
+    """Do the per-session work once: ROI features and the red image used for registration."""
+
+    session_id, mask_path, red_path, spacing, registration_mode = task
+    mask = _load_mask_stack(mask_path)
+    features = extract_roi_features(mask, session_id=session_id, spacing=spacing)
+    red = None if registration_mode == "legacy" else _prepare_red_image(red_path, mask.shape, spacing)
+    return features, red
+
+
 def _match_pair_task(task):
     """Run one independent pair calculation; return identifiers in task order."""
 
-    (session_a, session_b, pair_gap, mask_path_a, mask_path_b, red_path_a, red_path_b,
+    (session_a, session_b, pair_gap, mask_path_a, mask_path_b, prepared_red_a, prepared_red_b,
      params, spacing, features_a, features_b, registration_mode, smoothing_um) = task
     pair_start_seconds = time.perf_counter()
     mask_a = _load_mask_stack(Path(mask_path_a))
@@ -337,91 +381,79 @@ def _match_pair_task(task):
         )
         bundle = {"results":{"legacy":legacy}, "qc":{}, "conflicts":{}, "baseline_qc":None}
         if registration_mode != "legacy":
-            expected_registration_errors = (OSError, tifffile.TiffFileError, ValueError, RuntimeError, FloatingPointError)
-            if not red_path_a or not red_path_b:
-                _record_registration_failure(bundle, registration_mode, "red_image_missing")
+            image_a, step, failure_a = prepared_red_a
+            image_b, _, failure_b = prepared_red_b
+            failure = next((reason for reason in RED_FAILURE_REASONS if reason in (failure_a, failure_b)), None)
+            if failure is not None:
+                _record_registration_failure(bundle, registration_mode, failure)
             else:
                 try:
-                    red_a = tifffile.imread(red_path_a)
-                    red_b = tifffile.imread(red_path_b)
-                except expected_registration_errors:
-                    _record_registration_failure(bundle, registration_mode, "red_image_load_error")
+                    initial = restricted_transform(legacy.transform)
+                    baseline = {"stage":"legacy", "n_matches":len(legacy.balanced_matches),
+                                "inverse_error_max_um":0., **image_quality(image_a,image_b,initial,step,spacing),
+                                **correspondence_changes(legacy.balanced_matches,legacy.balanced_matches)}
+                except EXPECTED_REGISTRATION_ERRORS:
+                    _record_registration_failure(bundle, registration_mode, "affine_baseline_qc_error")
                 else:
-                    if red_a.shape != mask_a.shape or red_b.shape != mask_b.shape:
-                        _record_registration_failure(bundle, registration_mode, "red_grid_incompatible")
+                    bundle["baseline_qc"] = baseline
+                    try:
+                        affine, fit_info = fit_image_affine(image_a,image_b,initial,step)
+                    except EXPECTED_REGISTRATION_ERRORS:
+                        _record_registration_failure(bundle, registration_mode, "affine_registration_error")
                     else:
                         try:
-                            image_a, image_b, step = prepare_images(red_a, red_b, spacing)
-                        except expected_registration_errors:
-                            _record_registration_failure(bundle, registration_mode, "image_prepare_error")
+                            candidates, _matches, inverse_error = match_transformed_masks(
+                                mask_a,mask_b,features_a,features_b,affine,spacing, params=params)
+                            affine_result = _registered_pair_result(legacy,candidates,affine,features_a,features_b)
+                            affine_qc = {"stage":"image_affine", "n_matches":len(affine_result.balanced_matches),
+                                         "inverse_error_max_um":inverse_error,
+                                         **image_quality(image_a,image_b,affine,step,spacing),
+                                         **correspondence_changes(legacy.balanced_matches,affine_result.balanced_matches)}
+                            affine_reasons = guard_reasons(affine_qc,baseline)
+                        except EXPECTED_REGISTRATION_ERRORS:
+                            _record_registration_failure(bundle, registration_mode, "affine_qc_error")
                         else:
-                            try:
-                                initial = restricted_transform(legacy.transform)
-                                baseline = {"stage":"legacy", "n_matches":len(legacy.balanced_matches),
-                                            "inverse_error_max_um":0., **image_quality(image_a,image_b,initial,step,spacing),
-                                            **correspondence_changes(legacy.balanced_matches,legacy.balanced_matches)}
-                            except expected_registration_errors:
-                                _record_registration_failure(bundle, registration_mode, "affine_baseline_qc_error")
-                            else:
-                                bundle["baseline_qc"] = baseline
-                                try:
-                                    affine, fit_info = fit_image_affine(image_a,image_b,initial,step)
-                                except expected_registration_errors:
-                                    _record_registration_failure(bundle, registration_mode, "affine_registration_error")
+                            if not fit_info["optimizer_success"]:
+                                affine_reasons.append("affine_optimizer_not_converged")
+                            affine_qc.update(transform_reasons=affine_reasons, optimizer_success=fit_info["optimizer_success"])
+                            bundle["results"]["image_affine"] = affine_result
+                            bundle["qc"]["image_affine"] = affine_qc
+                            bundle["conflicts"]["image_affine"] = identity_conflicts(
+                                legacy.balanced_matches,affine_result.balanced_matches)
+                            if registration_mode == "image_affine_local":
+                                if affine_reasons:
+                                    bundle["qc"]["image_affine_local"] = _registration_failure_qc(
+                                        "image_affine_local", "local_unavailable_affine_qc_failed")
+                                    bundle["conflicts"]["image_affine_local"] = pd.DataFrame()
                                 else:
                                     try:
-                                        candidates, _matches, inverse_error = match_transformed_masks(
-                                            mask_a,mask_b,features_a,features_b,affine,spacing, params=params)
-                                        affine_result = _registered_pair_result(legacy,candidates,affine,features_a,features_b)
-                                        affine_qc = {"stage":"image_affine", "n_matches":len(affine_result.balanced_matches),
-                                                     "inverse_error_max_um":inverse_error,
-                                                     **image_quality(image_a,image_b,affine,step,spacing),
-                                                     **correspondence_changes(legacy.balanced_matches,affine_result.balanced_matches)}
-                                        affine_reasons = guard_reasons(affine_qc,baseline)
-                                    except expected_registration_errors:
-                                        _record_registration_failure(bundle, registration_mode, "affine_qc_error")
+                                        local = fit_smooth_field(image_a,image_b,affine,step,spacing,smoothing_um=smoothing_um)
+                                    except EXPECTED_REGISTRATION_ERRORS:
+                                        bundle["qc"]["image_affine_local"] = _registration_failure_qc(
+                                            "image_affine_local", "local_registration_error")
+                                        bundle["conflicts"]["image_affine_local"] = pd.DataFrame()
                                     else:
-                                        if not fit_info["optimizer_success"]:
-                                            affine_reasons.append("affine_optimizer_not_converged")
-                                        affine_qc.update(transform_reasons=affine_reasons, optimizer_success=fit_info["optimizer_success"])
-                                        bundle["results"]["image_affine"] = affine_result
-                                        bundle["qc"]["image_affine"] = affine_qc
-                                        bundle["conflicts"]["image_affine"] = identity_conflicts(
-                                            legacy.balanced_matches,affine_result.balanced_matches)
-                                        if registration_mode == "image_affine_local":
-                                            if affine_reasons:
-                                                bundle["qc"]["image_affine_local"] = _registration_failure_qc(
-                                                    "image_affine_local", "local_unavailable_affine_qc_failed")
-                                                bundle["conflicts"]["image_affine_local"] = pd.DataFrame()
-                                            else:
-                                                try:
-                                                    local = fit_smooth_field(image_a,image_b,affine,step,spacing,smoothing_um=smoothing_um)
-                                                except expected_registration_errors:
-                                                    bundle["qc"]["image_affine_local"] = _registration_failure_qc(
-                                                        "image_affine_local", "local_registration_error")
-                                                    bundle["conflicts"]["image_affine_local"] = pd.DataFrame()
-                                                else:
-                                                    try:
-                                                        candidates, _matches, inverse_error = match_transformed_masks(
-                                                            mask_a,mask_b,features_a,features_b,local,spacing, params=params)
-                                                        local_result = _registered_pair_result(legacy,candidates,local,features_a,features_b)
-                                                        local_qc = {"stage":"image_affine_local", "n_matches":len(local_result.balanced_matches),
-                                                                    "inverse_error_max_um":inverse_error,
-                                                                    **image_quality(image_a,image_b,local,step,spacing),
-                                                                    **correspondence_changes(legacy.balanced_matches,local_result.balanced_matches)}
-                                                        local_reasons = guard_reasons(local_qc,baseline)
-                                                        if local_qc["heldout_ncc"] < affine_qc["heldout_ncc"]+.005:
-                                                            local_reasons.append("local_field_has_no_meaningful_image_gain")
-                                                    except expected_registration_errors:
-                                                        bundle["qc"]["image_affine_local"] = _registration_failure_qc(
-                                                            "image_affine_local", "local_qc_error")
-                                                        bundle["conflicts"]["image_affine_local"] = pd.DataFrame()
-                                                    else:
-                                                        local_qc.update(transform_reasons=local_reasons, optimizer_success=True)
-                                                        bundle["results"]["image_affine_local"] = local_result
-                                                        bundle["qc"]["image_affine_local"] = local_qc
-                                                        bundle["conflicts"]["image_affine_local"] = identity_conflicts(
-                                                            legacy.balanced_matches,local_result.balanced_matches)
+                                        try:
+                                            candidates, _matches, inverse_error = match_transformed_masks(
+                                                mask_a,mask_b,features_a,features_b,local,spacing, params=params)
+                                            local_result = _registered_pair_result(legacy,candidates,local,features_a,features_b)
+                                            local_qc = {"stage":"image_affine_local", "n_matches":len(local_result.balanced_matches),
+                                                        "inverse_error_max_um":inverse_error,
+                                                        **image_quality(image_a,image_b,local,step,spacing),
+                                                        **correspondence_changes(legacy.balanced_matches,local_result.balanced_matches)}
+                                            local_reasons = guard_reasons(local_qc,baseline)
+                                            if local_qc["heldout_ncc"] < affine_qc["heldout_ncc"]+.005:
+                                                local_reasons.append("local_field_has_no_meaningful_image_gain")
+                                        except EXPECTED_REGISTRATION_ERRORS:
+                                            bundle["qc"]["image_affine_local"] = _registration_failure_qc(
+                                                "image_affine_local", "local_qc_error")
+                                            bundle["conflicts"]["image_affine_local"] = pd.DataFrame()
+                                        else:
+                                            local_qc.update(transform_reasons=local_reasons, optimizer_success=True)
+                                            bundle["results"]["image_affine_local"] = local_result
+                                            bundle["qc"]["image_affine_local"] = local_qc
+                                            bundle["conflicts"]["image_affine_local"] = identity_conflicts(
+                                                legacy.balanced_matches,local_result.balanced_matches)
     finally:
         del mask_a
         del mask_b
@@ -735,17 +767,16 @@ def run_daywise_roi_matching(
     records = load_session_manifest(manifest_path)
     validate_manifest_for_matching(records)
     manifest_hash = _sha256_file(manifest_path)
-    mask_hashes = {record.session_id: _sha256_file(record.mask_path) for record in records}
+    mask_hashes = dict(zip(
+        [record.session_id for record in records],
+        _hash_files(_sha256_file, [record.mask_path for record in records], pair_workers),
+    ))
     red_hashes = {}
     if registration_mode != "legacy":
-        for record in records:
-            if record.red_image_path is None:
-                red_hashes[record.session_id] = "missing"
-                continue
-            try:
-                red_hashes[record.session_id] = _sha256_file(record.red_image_path)
-            except OSError:
-                red_hashes[record.session_id] = "unreadable"
+        red_paths = [record.red_image_path for record in records]
+        for record, red_hash in zip(records, _hash_files(_optional_sha256_file, red_paths, pair_workers)):
+            missing = "missing" if record.red_image_path is None else "unreadable"
+            red_hashes[record.session_id] = red_hash or missing
     fingerprint = _fingerprint_run(
         manifest_hash=manifest_hash,
         records=records,
@@ -786,10 +817,18 @@ def run_daywise_roi_matching(
     feature_rows: list[pd.DataFrame] = []
     features_by_session: dict[str, pd.DataFrame] = {}
     input_hashes: list[dict[str, object]] = []
-    for record in records:
+    prepared_red: dict[str, tuple] = {}
+    prepared_sessions = run_tasks(
+        _prepare_session_task,
+        [
+            (record.session_id, record.mask_path, record.red_image_path, spacing, registration_mode)
+            for record in records
+        ],
+        pair_workers,
+    )
+    for record, (feature_table, red_image) in zip(records, prepared_sessions):
         mask_hash = mask_hashes[record.session_id]
-        mask_stack = _load_mask_stack(record.mask_path)
-        feature_table = extract_roi_features(mask_stack, session_id=record.session_id, spacing=spacing)
+        prepared_red[record.session_id] = red_image
         feature_table = feature_table.copy()
         feature_table.insert(0, "session_index", int(record.session_index))
         feature_table["session_id"] = record.session_id
@@ -833,8 +872,8 @@ def run_daywise_roi_matching(
                 pair_gap,
                 str(session_by_id[session_a].mask_path),
                 str(session_by_id[session_b].mask_path),
-                str(session_by_id[session_a].red_image_path) if session_by_id[session_a].red_image_path else "",
-                str(session_by_id[session_b].red_image_path) if session_by_id[session_b].red_image_path else "",
+                prepared_red[session_a],
+                prepared_red[session_b],
                 params,
                 spacing,
                 features_by_session[session_a],
@@ -844,20 +883,10 @@ def run_daywise_roi_matching(
             ))
 
     stage_start_seconds = time.perf_counter()
-    if pair_workers == 1:
-        completed_pairs = map(_match_pair_task, pair_tasks)
-        executor = None
-    else:
-        executor = ProcessPoolExecutor(max_workers=pair_workers)
-        completed_pairs = executor.map(_match_pair_task, pair_tasks)
-    try:
-        for session_a, session_b, bundle, pair_elapsed_seconds in completed_pairs:
-            key = (session_a, session_b)
-            pair_bundles[key] = bundle
-            pair_elapsed[key] = float(pair_elapsed_seconds)
-    finally:
-        if executor is not None:
-            executor.shutdown()
+    for session_a, session_b, bundle, pair_elapsed_seconds in run_tasks(_match_pair_task, pair_tasks, pair_workers):
+        key = (session_a, session_b)
+        pair_bundles[key] = bundle
+        pair_elapsed[key] = float(pair_elapsed_seconds)
 
     pair_results, registration_qc, registration_conflicts = _select_registration_results(
         pair_bundles, ordered_sessions, registration_mode, registration_smoothing_um,
@@ -991,8 +1020,21 @@ def run_daywise_roi_matching(
     track_length_summary.to_csv(output_dir / "track_length_summary.csv", index=False)
     track_graph_seconds = time.perf_counter() - stage_start_seconds
 
+    if registration_mode == "legacy":
+        red_file_hashes = _hash_files(
+            _optional_sha256_file, [record.red_image_path for record in records], pair_workers)
+    else:
+        red_file_hashes = [
+            None if red_hashes[record.session_id] in ("missing", "unreadable") else red_hashes[record.session_id]
+            for record in records
+        ]
+    green_file_hashes = _hash_files(
+        lambda path: None if path is None else _sha256_file(path),
+        [record.green_image_path for record in records],
+        pair_workers,
+    )
     input_hash_records = []
-    for record in records:
+    for record, red_file_hash, green_file_hash in zip(records, red_file_hashes, green_file_hashes):
         input_hash_records.append(
             {
                 "session_index": int(record.session_index),
@@ -1001,8 +1043,8 @@ def run_daywise_roi_matching(
                 "mask_sha256": mask_hashes[record.session_id],
                 "red_image_path": str(record.red_image_path) if record.red_image_path is not None else "",
                 "green_image_path": str(record.green_image_path) if record.green_image_path is not None else "",
-                "red_sha256": _optional_sha256_file(record.red_image_path),
-                "green_sha256": _sha256_file(record.green_image_path) if record.green_image_path is not None else None,
+                "red_sha256": red_file_hash,
+                "green_sha256": green_file_hash,
             }
         )
 
@@ -1127,6 +1169,7 @@ def run_daywise_roi_matching(
                     max_total_examples=int(qc_max_total_examples),
                     generate_visual_examples=True,
                     random_seed=int(qc_random_seed),
+                    workers=pair_workers,
                 )
             )
             run_log_payload["qc_status"] = "completed"
@@ -1182,7 +1225,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--xy-um-per-px", type=float, default=710.0 / 1024.0, help="XY pixel spacing in micrometers.")
     parser.add_argument("--z-um-per-plane", type=float, default=5.0, help="Z spacing in micrometers.")
     parser.add_argument("--max-pair-gap", type=int, default=2, help="Maximum allowed session gap for pairwise matching.")
-    parser.add_argument("--pair-workers", type=int, default=1, help="Independent session-pair worker processes (default: 1).")
+    parser.add_argument("--pair-workers", type=int, default=1, help="Worker processes for sessions, session pairs and QC figures (default: 1).")
     parser.add_argument("--registration-mode", choices=REGISTRATION_MODES, default=DEFAULT_REGISTRATION_MODE, help=f"Pair registration method (default: {DEFAULT_REGISTRATION_MODE}).")
     parser.add_argument("--registration-smoothing-um", type=float, default=DEFAULT_LOCAL_SMOOTHING_UM, help="Local registration smoothing scale in micrometers.")
     parser.add_argument("--save-candidates", action="store_true", help="Write the full candidate table.")

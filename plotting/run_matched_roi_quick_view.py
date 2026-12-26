@@ -2,6 +2,7 @@
 from __future__ import annotations
 import argparse
 from pathlib import Path
+import sys
 import time
 import numpy as np
 import pandas as pd
@@ -11,6 +12,12 @@ from matplotlib.colors import Normalize
 from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LinearSegmentedColormap
 from longitudinal_session import resolve_longitudinal_session_metadata
+
+_CORE = str(Path(__file__).resolve().parent.parent / "core")
+if _CORE not in sys.path:
+    sys.path.append(_CORE)
+
+from parallel_tasks import run_tasks
 
 def extract_centered_crop_with_padding(image_2d, *, center_y, center_x, height, width, fill_value=0):
     if height <= 0 or width <= 0: raise ValueError("crop dimensions must be positive")
@@ -138,7 +145,7 @@ def _mask_geometry(mask: np.ndarray, label: int, padding: int):
     )
 
 
-def _render_ranked_bounded_fallback_batch(*, specs, tracks_by_uid, sessions, features, z_radius, crop_padding_px, min_crop_size_px, lut_low_percentile, lut_high_percentile):
+def _render_ranked_bounded_fallback_batch(*, specs, tracks_by_uid, sessions, features, z_radius, crop_padding_px, min_crop_size_px, lut_low_percentile, lut_high_percentile, workers=1):
     started = time.perf_counter()
     unique_uids = list(dict.fromkeys(str(track_uid) for track_uid, _ in specs))
     states = {
@@ -219,9 +226,10 @@ def _render_ranked_bounded_fallback_batch(*, specs, tracks_by_uid, sessions, fea
     prepare_seconds = time.perf_counter() - prepare_started
 
     render_started = time.perf_counter()
-    for track_uid, output_path in specs:
-        state = states[str(track_uid)]
-        _render_prepared_track(state["track"], state["loaded"], state["prepared"], state["reds"], state["greens"], state["height"], state["width"], offsets, output_path, lut_low_percentile=lut_low_percentile, lut_high_percentile=lut_high_percentile)
+    run_tasks(_render_track_task, [
+        (states[str(track_uid)], offsets, output_path, lut_low_percentile, lut_high_percentile)
+        for track_uid, output_path in specs
+    ], workers)
     total_reads = int(len(sessions) * 3 + fallback_mask_reads)
     return {
         "n_selected_outputs": len(specs),
@@ -288,6 +296,26 @@ def _render_prepared_track(track, loaded, prepared, reds, greens, height, width,
         pd.DataFrame(metadata_rows).to_csv(Path(output_path).with_name(Path(output_path).stem + "_metadata.csv"), index=False)
 
 
+def _render_track_task(task):
+    state, offsets, output_path, lut_low_percentile, lut_high_percentile = task
+    _render_prepared_track(state["track"], state["loaded"], state["prepared"], state["reds"], state["greens"], state["height"], state["width"], offsets, output_path, lut_low_percentile=lut_low_percentile, lut_high_percentile=lut_high_percentile)
+
+
+def _features_for_specs(features, specs, tracks_by_uid, sessions):
+    """Keep only feature rows of the selected tracks, so each lookup scans few rows."""
+    if features is None or not {"session_id", "label"}.issubset(features.columns):
+        return features
+    wanted = {
+        (str(session_id), int(label))
+        for track_uid, _ in specs
+        for session_id in sessions["session_id"]
+        if not pd.isna(label := tracks_by_uid[str(track_uid)].get(f"{session_id}_roi", np.nan))
+    }
+    labels = pd.to_numeric(features["label"], errors="coerce")
+    keys = zip(features["session_id"].astype(str), labels)
+    return features.loc[[key in wanted for key in keys]]
+
+
 def _feature_batch_ready(specs, tracks_by_uid, sessions, features, padding):
     if features is None:
         return False
@@ -300,7 +328,7 @@ def _feature_batch_ready(specs, tracks_by_uid, sessions, features, padding):
     return True
 
 
-def _render_ranked_feature_batch(*, specs, tracks_by_uid, sessions, features, z_radius, crop_padding_px, min_crop_size_px, lut_low_percentile, lut_high_percentile):
+def _render_ranked_feature_batch(*, specs, tracks_by_uid, sessions, features, z_radius, crop_padding_px, min_crop_size_px, lut_low_percentile, lut_high_percentile, workers=1):
     started = time.perf_counter()
     unique_uids = list(dict.fromkeys(str(track_uid) for track_uid, _ in specs))
     states = {
@@ -355,9 +383,10 @@ def _render_ranked_feature_batch(*, specs, tracks_by_uid, sessions, features, z_
         del mask, red, green
     prepare_seconds = time.perf_counter() - load_started
     render_started = time.perf_counter()
-    for track_uid, output_path in specs:
-        state = states[str(track_uid)]
-        _render_prepared_track(state["track"], state["loaded"], state["prepared"], state["reds"], state["greens"], state["height"], state["width"], offsets, output_path, lut_low_percentile=lut_low_percentile, lut_high_percentile=lut_high_percentile)
+    run_tasks(_render_track_task, [
+        (states[str(track_uid)], offsets, output_path, lut_low_percentile, lut_high_percentile)
+        for track_uid, output_path in specs
+    ], workers)
     return {
         "n_selected_outputs": len(specs),
         "n_unique_tracks_prepared": len(unique_uids),
@@ -372,14 +401,20 @@ def _render_ranked_feature_batch(*, specs, tracks_by_uid, sessions, features, z_
     }
 
 
-def render_ranked_roi_batch(*, specs, tracks_table, session_table, feature_table=None, z_radius=0, crop_padding_px=20, min_crop_size_px=48, lut_low_percentile=2.0, lut_high_percentile=98.0):
-    """Render selected tracks while retaining only one raw volume per session."""
+def render_ranked_roi_batch(*, specs, tracks_table, session_table, feature_table=None, z_radius=0, crop_padding_px=20, min_crop_size_px=48, lut_low_percentile=2.0, lut_high_percentile=98.0, workers=1):
+    """Render selected tracks while retaining only one raw volume per session.
+
+    ``workers`` processes draw the figures; the images do not depend on it.
+    """
     if z_radius < 0:
         raise ValueError("render_z_radius must be >= 0")
     if not specs:
         return {"n_selected_outputs": 0, "n_unique_tracks_prepared": 0, "n_sessions": 0, "reads": 0, "fallbacks": 0, "full_stack_reads": 0, "geometry_fallbacks": 0, "prepare_seconds": 0.0, "render_seconds": 0.0, "total_seconds": 0.0}
     sessions = resolve_longitudinal_session_metadata(session_table)
-    tracks_by_uid = {str(row.track_uid): row for _, row in tracks_table.iterrows()}
+    selected_uids = {str(track_uid) for track_uid, _ in specs}
+    selected_tracks = tracks_table.loc[tracks_table["track_uid"].astype(str).isin(selected_uids)]
+    tracks_by_uid = {str(row.track_uid): row for _, row in selected_tracks.iterrows()}
+    feature_table = _features_for_specs(feature_table, specs, tracks_by_uid, sessions)
     if _feature_batch_ready(specs, tracks_by_uid, sessions, feature_table, crop_padding_px):
         return _render_ranked_feature_batch(
             specs=specs,
@@ -391,6 +426,7 @@ def render_ranked_roi_batch(*, specs, tracks_table, session_table, feature_table
             min_crop_size_px=min_crop_size_px,
             lut_low_percentile=lut_low_percentile,
             lut_high_percentile=lut_high_percentile,
+            workers=workers,
         )
     return _render_ranked_bounded_fallback_batch(
         specs=specs,
@@ -402,6 +438,7 @@ def render_ranked_roi_batch(*, specs, tracks_table, session_table, feature_table
         min_crop_size_px=min_crop_size_px,
         lut_low_percentile=lut_low_percentile,
         lut_high_percentile=lut_high_percentile,
+        workers=workers,
     )
 
 def _tracks_from_raw_table(raw_table, policy):
@@ -413,9 +450,16 @@ def _tracks_from_raw_table(raw_table, policy):
     if (counts > 1).any(): raise ValueError("Conflicting session_roi_label values across channel rows")
     rows = selected[check_cols].drop_duplicates()
     tracks = rows.groupby([key, "roi_id", "track_uid"], as_index=False).first()
-    for _, row in tracks.iterrows():
-        values = rows[(rows[key] == row[key]) & (rows["track_uid"] == row["track_uid"])]
-        for _, value in values.iterrows(): tracks.loc[tracks.index[tracks[key] == row[key]][0], f"{value.session_id}_roi"] = value.session_roi_label
+    track_rows = rows.groupby([key, "track_uid"]).indices
+    first_row = {}
+    for position, value in enumerate(tracks[key]): first_row.setdefault(value, position)
+    session_ids, labels = rows["session_id"].tolist(), rows["session_roi_label"].tolist()
+    columns = {}
+    for track_key in zip(tracks[key], tracks["track_uid"]):
+        for row in track_rows[track_key]:
+            column = columns.setdefault(f"{session_ids[row]}_roi", np.full(len(tracks), np.nan))
+            column[first_row[track_key[0]]] = labels[row]
+    for name, column in columns.items(): tracks[name] = column
     tracks["match_policy"] = policy
     return tracks
 

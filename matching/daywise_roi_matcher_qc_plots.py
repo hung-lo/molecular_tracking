@@ -20,6 +20,8 @@ for _import_dir in (_REPO_ROOT / "core", _REPO_ROOT / "matching"):
     if _import_dir_str not in sys.path:
         sys.path.append(_import_dir_str)
 
+from parallel_tasks import run_tasks
+
 
 @dataclass(frozen=True)
 class MatchingQCConfig:
@@ -36,6 +38,7 @@ class MatchingQCConfig:
     max_total_examples: int = 100
     generate_visual_examples: bool = True
     random_seed: int = 0
+    workers: int = 1
 
 
 DaywiseQCPlotConfig = MatchingQCConfig
@@ -565,6 +568,102 @@ def _render_large_z_examples(
     return paths
 
 
+def _write_pair_qc(pair, pair_rows, accepted_labels, *, manifest, features_by_session, volumes, output_dir, z_spacing, dpi, profile=None):
+    """Write the QC tables and figures of one session pair; return its paths and summary row.
+
+    ``volumes`` caches the loaded ``(red, mask)`` stacks by session.
+    """
+    sa, sb = pair
+    pair_manifest = manifest.loc[manifest.session_id.astype(str).isin([sa, sb])]
+    examples_dir = output_dir / "pair_examples"; axial_dir = output_dir / "axial_shift"; tables_dir = output_dir / "tables"
+    paths = []
+    raw_started = time.perf_counter()
+    for session in (sa, sb):
+        if session in volumes:
+            continue
+        row = manifest.loc[manifest.session_id.astype(str).eq(session)]
+        if row.empty:
+            continue
+        red_path, mask_path = Path(str(row.iloc[0]["red_image_path"])), Path(str(row.iloc[0]["mask_path"]))
+        if red_path.is_file() and mask_path.is_file():
+            volumes[session] = (tifffile.imread(red_path), tifffile.imread(mask_path))
+            if profile is not None:
+                profile["full_stack_reads"] = profile.get("full_stack_reads", 0) + 2
+    if profile is not None:
+        profile["raw_load_seconds"] = profile.get("raw_load_seconds", 0.0) + time.perf_counter() - raw_started
+    if sa in volumes:
+        shape = (volumes[sa][1].shape[1], volumes[sa][1].shape[2])
+    else:
+        shape = _tiff_stack_shape(pair_manifest.loc[pair_manifest.session_id.astype(str).eq(sa)].iloc[0]["mask_path"])[1:]
+        if profile is not None:
+            profile["shape_metadata_reads"] = profile.get("shape_metadata_reads", 0) + 1
+    enriched=add_spatial_and_z_qc_columns(pair_rows, features_by_session[sa], target_features=features_by_session[sb], image_shape_yx=shape, z_spacing_um=z_spacing)
+    dates = manifest.set_index(manifest.session_id.astype(str))["acquisition_date"]
+    enriched["acquisition_date_a"] = dates.get(sa, "")
+    enriched["acquisition_date_b"] = dates.get(sb, "")
+    enriched["rejection_reason"] = enriched.apply(lambda r: "" if bool(r.accepted_graph) else _candidate_rejection_reason(r), axis=1)
+    source_features = features_by_session[sa].copy()
+    source_base = source_features.rename(columns={"label": "label_a", "centroid_x": "source_x", "centroid_y": "source_y"})
+    source_lookup_started = time.perf_counter()
+    source_base["accepted_for_track"] = source_base["label_a"].map(str).isin(accepted_labels)
+    if profile is not None:
+        profile["accepted_source_annotation_seconds"] = (
+            profile.get("accepted_source_annotation_seconds", 0.0)
+            + time.perf_counter()
+            - source_lookup_started
+        )
+    source_base["long_axis_position_normalized"] = np.clip((source_base["source_x"] / max(shape[1]-1, 1)) if detect_long_axis(shape) == "x" else (source_base["source_y"] / max(shape[0]-1, 1)), 0, 1)
+    source_base["bin"] = np.minimum((source_base["long_axis_position_normalized"] * 5).astype(int), 4)
+    source_base["spatial_grid_row"] = np.minimum((source_base["source_y"] / max(shape[0], 1) * 3).astype(int), 2)
+    source_base["spatial_grid_col"] = np.minimum((source_base["source_x"] / max(shape[1], 1) * 3).astype(int), 2)
+    source_base["short_axis_position_normalized"] = np.clip((source_base["source_y"] / max(shape[0]-1, 1)) if detect_long_axis(shape) == "x" else (source_base["source_x"] / max(shape[1]-1, 1)), 0, 1)
+    high_pool = enriched.loc[enriched["accepted_graph"].fillna(False).astype(bool) & enriched.get("high_rule", pd.Series(False, index=enriched.index)).fillna(False).astype(bool)]
+    high = select_spatial_examples(high_pool, accepted=True)
+    rejected = select_spatial_examples(enriched, accepted=False)
+    for selected, column in ((high, "selected_high_confidence_example"), (rejected, "selected_rejected_example")):
+        enriched[column]=False
+        if not selected.empty: enriched[column] = enriched.get("_candidate_row_id", enriched.index).isin(selected["_candidate_row_id"])
+    large=pd.concat([enriched.loc[enriched.accepted_for_track].sort_values("raw_abs_delta_z_planes", ascending=False).head(2), enriched.loc[~enriched.accepted_for_track].sort_values("raw_abs_delta_z_planes", ascending=False).head(2)])
+    enriched["selected_large_z_example"] = enriched.get("_candidate_row_id", enriched.index).isin(large.get("_candidate_row_id", large.index))
+    render_started = time.perf_counter()
+    for selected, name, title in ((high, "high_confidence_accepted", "High-confidence accepted"), (rejected, "informative_rejected", "Informative rejected")):
+        path=examples_dir/f"{sa}_{sb}_{name}.png"; _render_match_contact_sheet(selected, pair_manifest, path, title=f"{title}: {sa} -> {sb}", dpi=dpi, volumes=volumes, features_by_session=features_by_session, profile=profile); paths.append(path)
+    paths.extend(_render_large_z_examples(large, pair_manifest, examples_dir / "large_z_shift", pair_name=f"{sa}_{sb}", dpi=dpi, volumes=volumes, features_by_session=features_by_session, profile=profile))
+    if profile is not None:
+        profile["pair_render_seconds"] = profile.get("pair_render_seconds", 0.0) + time.perf_counter() - render_started
+    enriched.to_csv(tables_dir/f"{sa}_{sb}_matching_qc_examples.csv", index=False)
+    accepted_high=enriched.loc[enriched.accepted_for_track & enriched.high_rule.astype(bool)]
+    n_source = int(source_base["label_a"].nunique())
+    n_accepted = int(source_base["accepted_for_track"].sum())
+    summary = {"session_a": sa, "session_b": sb, "n_source_rois": n_source, "n_accepted_source_rois": n_accepted, "accepted_fraction": n_accepted / n_source if n_source else np.nan, "n_high_confidence": int(len(accepted_high)), "median_raw_delta_z_planes": accepted_high["raw_delta_z_planes"].median(), "median_abs_raw_delta_z_planes": accepted_high["raw_abs_delta_z_planes"].median(), "p90_abs_raw_delta_z_planes": accepted_high["raw_abs_delta_z_planes"].quantile(.9), "long_axis": enriched["long_axis"].iloc[0]}
+    frac=source_roi_match_fraction(enriched, all_source_rois=source_base.rename(columns={"source_x": "source_x"}))
+    frac.to_csv(tables_dir/f"{sa}_{sb}_match_fraction_by_long_axis.csv", index=False)
+    medians = accepted_high.copy(); medians["bin"] = np.minimum((medians.long_axis_position_normalized * 5).astype(int), 4)
+    medians = medians.groupby("bin").agg(bin_center=("long_axis_position_normalized", "mean"), n_matches=("raw_delta_z_planes", "count"), median_delta_z_planes=("raw_delta_z_planes", "median"), median_abs_delta_z_planes=("raw_abs_delta_z_planes", "median")).reset_index()
+    medians.insert(0, "session_a", sa); medians.insert(1, "session_b", sb); medians.to_csv(tables_dir/f"{sa}_{sb}_axial_shift_bins.csv", index=False)
+    fig, axes=plt.subplots(1,3,figsize=(14,4));
+    axes[0].scatter(accepted_high.long_axis_position_normalized, accepted_high.raw_delta_z_planes, s=8); axes[0].plot(medians.bin_center, medians.median_delta_z_planes, "o-"); axes[0].set_title("Signed raw dz vs long axis"); axes[1].scatter(accepted_high.long_axis_position_normalized, accepted_high.raw_abs_delta_z_planes, s=8); axes[1].plot(medians.bin_center, medians.median_abs_delta_z_planes, "o-"); axes[1].set_title("Absolute raw dz vs long axis"); axes[2].bar(frac.bin.astype(str), frac.accepted_fraction); axes[2].set_title("Accepted source fraction")
+    for ax in axes: ax.grid(alpha=.2); ax.set_xlabel("normalized long-axis position")
+    path=axial_dir/f"{sa}_{sb}_axial_shift_qc.png"; _save_figure(path,fig,dpi=dpi); paths.append(path)
+    fig, axes=plt.subplots(1,2,figsize=(9,3.5)); axes[0].hist(accepted_high.raw_delta_z_planes.dropna(), bins=15); axes[0].set_title("Signed raw dz (planes)"); axes[1].hist(accepted_high.raw_abs_delta_z_planes.dropna(), bins=15); axes[1].set_title("Absolute raw dz (planes)"); path=axial_dir/f"{sa}_{sb}_delta_z_distribution.png"; _save_figure(path,fig,dpi=dpi); paths.append(path)
+    return paths, summary
+
+
+def _pair_qc_batch(task):
+    """Process consecutive session pairs, keeping a stack loaded while later pairs need it."""
+
+    pairs, options = task
+    profile: dict[str, float] = {}
+    volumes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    results = []
+    for position, (pair, pair_rows, accepted_labels) in enumerate(pairs):
+        results.append(_write_pair_qc(pair, pair_rows, accepted_labels, volumes=volumes, profile=profile, **options))
+        still_needed = {session for later_pair, _, _ in pairs[position + 1:] for session in later_pair}
+        for session in set(volumes) - still_needed:
+            del volumes[session]
+    return results, profile
+
+
 def _generate_spatial_pair_qc(
     match_dir: Path,
     output_dir: Path,
@@ -574,6 +673,7 @@ def _generate_spatial_pair_qc(
     dpi: int,
     include_skip_pairs: bool = False,
     profile: dict[str, float] | None = None,
+    workers: int = 1,
 ) -> list[Path]:
     manifest = _load_csv(match_dir, "session_manifest_resolved.csv")
     features_by_session = _load_pair_features(match_dir)
@@ -602,86 +702,34 @@ def _generate_spatial_pair_qc(
     rows["accepted_graph"] = [key in accepted_graph for key in keys]
     rows["accepted_for_track"] = rows["accepted_graph"]
     rows["rejection_reason"] = rows.apply(lambda r: "" if r.accepted_for_track else _candidate_rejection_reason(r), axis=1)
-    paths=[]; summaries=[]; examples_dir=output_dir / "pair_examples"; (examples_dir / "large_z_shift").mkdir(parents=True, exist_ok=True); axial_dir=output_dir / "axial_shift"; tables_dir=output_dir / "tables"
+    paths=[]; summaries=[]; (output_dir / "pair_examples" / "large_z_shift").mkdir(parents=True, exist_ok=True); tables_dir=output_dir / "tables"
     run_log = _load_json(match_dir, "run_log.json")
     z_spacing = run_log.get("spacing", {}).get("z_um") if isinstance(run_log.get("spacing"), dict) else None
     shape_cache: dict[str, tuple[int, int]] = {}
+    pairs = []
     for pair, pair_rows in rows.groupby(["session_a", "session_b"], sort=True):
-        sa, sb = pair; ma = manifest.loc[manifest.session_id.astype(str).eq(sa)];
-        if ma.empty: continue
+        if not manifest.session_id.astype(str).eq(pair[0]).any(): continue
         if not include_skip_pairs and "pair_gap" in pair_rows and int(pair_rows["pair_gap"].iloc[0]) != 1: continue
-        pair_manifest = manifest.loc[manifest.session_id.astype(str).isin([sa, sb])]
-        volumes: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        raw_started = time.perf_counter()
-        for session in (sa, sb):
-            row = manifest.loc[manifest.session_id.astype(str).eq(session)]
-            if row.empty:
-                continue
-            red_path, mask_path = Path(str(row.iloc[0]["red_image_path"])), Path(str(row.iloc[0]["mask_path"]))
-            if red_path.is_file() and mask_path.is_file():
-                volumes[session] = (tifffile.imread(red_path), tifffile.imread(mask_path))
-                if profile is not None:
-                    profile["full_stack_reads"] = profile.get("full_stack_reads", 0) + 2
+        pairs.append((pair, pair_rows, accepted_sources_by_pair.get(pair, set())))
+    n_batches = max(1, min(int(workers), len(pairs)))
+    batches = [pairs[len(pairs) * i // n_batches:len(pairs) * (i + 1) // n_batches] for i in range(n_batches)]
+    tasks = [
+        (batch, {
+            "manifest": manifest,
+            "features_by_session": {session: features_by_session[session] for pair, _, _ in batch for session in pair},
+            "output_dir": output_dir,
+            "z_spacing": z_spacing,
+            "dpi": dpi,
+        })
+        for batch in batches
+    ]
+    for results, batch_profile in run_tasks(_pair_qc_batch, tasks, workers):
+        for pair_paths, summary in results:
+            paths.extend(pair_paths)
+            summaries.append(summary)
         if profile is not None:
-            profile["raw_load_seconds"] = profile.get("raw_load_seconds", 0.0) + time.perf_counter() - raw_started
-        if sa in volumes:
-            shape = (volumes[sa][1].shape[1], volumes[sa][1].shape[2])
-        else:
-            if sa not in shape_cache:
-                shape_cache[sa] = _tiff_stack_shape(ma.iloc[0]["mask_path"])[1:]
-                if profile is not None:
-                    profile["shape_metadata_reads"] = profile.get("shape_metadata_reads", 0) + 1
-            shape = shape_cache[sa]
-        enriched=add_spatial_and_z_qc_columns(pair_rows, features_by_session[sa], target_features=features_by_session[sb], image_shape_yx=shape, z_spacing_um=z_spacing)
-        dates = manifest.set_index(manifest.session_id.astype(str))["acquisition_date"]
-        enriched["acquisition_date_a"] = dates.get(sa, "")
-        enriched["acquisition_date_b"] = dates.get(sb, "")
-        enriched["rejection_reason"] = enriched.apply(lambda r: "" if bool(r.accepted_graph) else _candidate_rejection_reason(r), axis=1)
-        source_features = features_by_session[sa].copy()
-        source_base = source_features.rename(columns={"label": "label_a", "centroid_x": "source_x", "centroid_y": "source_y"})
-        source_lookup_started = time.perf_counter()
-        accepted_labels = accepted_sources_by_pair.get((sa, sb), set())
-        source_base["accepted_for_track"] = source_base["label_a"].map(str).isin(accepted_labels)
-        if profile is not None:
-            profile["accepted_source_annotation_seconds"] = (
-                profile.get("accepted_source_annotation_seconds", 0.0)
-                + time.perf_counter()
-                - source_lookup_started
-            )
-        source_base["long_axis_position_normalized"] = np.clip((source_base["source_x"] / max(shape[1]-1, 1)) if detect_long_axis(shape) == "x" else (source_base["source_y"] / max(shape[0]-1, 1)), 0, 1)
-        source_base["bin"] = np.minimum((source_base["long_axis_position_normalized"] * 5).astype(int), 4)
-        source_base["spatial_grid_row"] = np.minimum((source_base["source_y"] / max(shape[0], 1) * 3).astype(int), 2)
-        source_base["spatial_grid_col"] = np.minimum((source_base["source_x"] / max(shape[1], 1) * 3).astype(int), 2)
-        source_base["short_axis_position_normalized"] = np.clip((source_base["source_y"] / max(shape[0]-1, 1)) if detect_long_axis(shape) == "x" else (source_base["source_x"] / max(shape[1]-1, 1)), 0, 1)
-        high_pool = enriched.loc[enriched["accepted_graph"].fillna(False).astype(bool) & enriched.get("high_rule", pd.Series(False, index=enriched.index)).fillna(False).astype(bool)]
-        high = select_spatial_examples(high_pool, accepted=True)
-        rejected = select_spatial_examples(enriched, accepted=False)
-        for selected, column in ((high, "selected_high_confidence_example"), (rejected, "selected_rejected_example")):
-            enriched[column]=False
-            if not selected.empty: enriched[column] = enriched.get("_candidate_row_id", enriched.index).isin(selected["_candidate_row_id"])
-        large=pd.concat([enriched.loc[enriched.accepted_for_track].sort_values("raw_abs_delta_z_planes", ascending=False).head(2), enriched.loc[~enriched.accepted_for_track].sort_values("raw_abs_delta_z_planes", ascending=False).head(2)])
-        enriched["selected_large_z_example"] = enriched.get("_candidate_row_id", enriched.index).isin(large.get("_candidate_row_id", large.index))
-        render_started = time.perf_counter()
-        for selected, name, title in ((high, "high_confidence_accepted", "High-confidence accepted"), (rejected, "informative_rejected", "Informative rejected")):
-            path=examples_dir/f"{sa}_{sb}_{name}.png"; _render_match_contact_sheet(selected, pair_manifest, path, title=f"{title}: {sa} -> {sb}", dpi=dpi, volumes=volumes, features_by_session=features_by_session, profile=profile); paths.append(path)
-        paths.extend(_render_large_z_examples(large, pair_manifest, examples_dir / "large_z_shift", pair_name=f"{sa}_{sb}", dpi=dpi, volumes=volumes, features_by_session=features_by_session, profile=profile))
-        if profile is not None:
-            profile["pair_render_seconds"] = profile.get("pair_render_seconds", 0.0) + time.perf_counter() - render_started
-        enriched.to_csv(tables_dir/f"{sa}_{sb}_matching_qc_examples.csv", index=False)
-        accepted_high=enriched.loc[enriched.accepted_for_track & enriched.high_rule.astype(bool)]
-        n_source = int(source_base["label_a"].nunique())
-        n_accepted = int(source_base["accepted_for_track"].sum())
-        summaries.append({"session_a": sa, "session_b": sb, "n_source_rois": n_source, "n_accepted_source_rois": n_accepted, "accepted_fraction": n_accepted / n_source if n_source else np.nan, "n_high_confidence": int(len(accepted_high)), "median_raw_delta_z_planes": accepted_high["raw_delta_z_planes"].median(), "median_abs_raw_delta_z_planes": accepted_high["raw_abs_delta_z_planes"].median(), "p90_abs_raw_delta_z_planes": accepted_high["raw_abs_delta_z_planes"].quantile(.9), "long_axis": enriched["long_axis"].iloc[0]})
-        frac=source_roi_match_fraction(enriched, all_source_rois=source_base.rename(columns={"source_x": "source_x"}))
-        frac.to_csv(tables_dir/f"{sa}_{sb}_match_fraction_by_long_axis.csv", index=False)
-        medians = accepted_high.copy(); medians["bin"] = np.minimum((medians.long_axis_position_normalized * 5).astype(int), 4)
-        medians = medians.groupby("bin").agg(bin_center=("long_axis_position_normalized", "mean"), n_matches=("raw_delta_z_planes", "count"), median_delta_z_planes=("raw_delta_z_planes", "median"), median_abs_delta_z_planes=("raw_abs_delta_z_planes", "median")).reset_index()
-        medians.insert(0, "session_a", sa); medians.insert(1, "session_b", sb); medians.to_csv(tables_dir/f"{sa}_{sb}_axial_shift_bins.csv", index=False)
-        fig, axes=plt.subplots(1,3,figsize=(14,4));
-        axes[0].scatter(accepted_high.long_axis_position_normalized, accepted_high.raw_delta_z_planes, s=8); axes[0].plot(medians.bin_center, medians.median_delta_z_planes, "o-"); axes[0].set_title("Signed raw dz vs long axis"); axes[1].scatter(accepted_high.long_axis_position_normalized, accepted_high.raw_abs_delta_z_planes, s=8); axes[1].plot(medians.bin_center, medians.median_abs_delta_z_planes, "o-"); axes[1].set_title("Absolute raw dz vs long axis"); axes[2].bar(frac.bin.astype(str), frac.accepted_fraction); axes[2].set_title("Accepted source fraction")
-        for ax in axes: ax.grid(alpha=.2); ax.set_xlabel("normalized long-axis position")
-        path=axial_dir/f"{sa}_{sb}_axial_shift_qc.png"; _save_figure(path,fig,dpi=dpi); paths.append(path)
-        fig, axes=plt.subplots(1,2,figsize=(9,3.5)); axes[0].hist(accepted_high.raw_delta_z_planes.dropna(), bins=15); axes[0].set_title("Signed raw dz (planes)"); axes[1].hist(accepted_high.raw_abs_delta_z_planes.dropna(), bins=15); axes[1].set_title("Absolute raw dz (planes)"); path=axial_dir/f"{sa}_{sb}_delta_z_distribution.png"; _save_figure(path,fig,dpi=dpi); paths.append(path)
+            for name, value in batch_profile.items():
+                profile[name] = profile.get(name, 0) + value
     seen_pairs = {(str(row["session_a"]), str(row["session_b"])) for row in summaries}
     ordered = manifest.sort_values("session_index") if "session_index" in manifest.columns else manifest
     for first, second in zip(ordered.iloc[:-1].itertuples(), ordered.iloc[1:].itertuples()):
@@ -749,6 +797,7 @@ def generate_matching_qc(config: MatchingQCConfig) -> dict[str, Path]:
                     dpi=int(config.dpi),
                     include_skip_pairs=bool(config.include_skip_pairs),
                     profile=qc_profile,
+                    workers=int(config.workers),
                 )
             )
         saved_paths.extend(
@@ -888,6 +937,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-total-examples", type=int, default=100)
     parser.add_argument("--no-visual-examples", action="store_true", help="Skip generating figure artifacts.")
     parser.add_argument("--random-seed", type=int, default=0)
+    parser.add_argument("--workers", type=int, default=1, help="Worker processes for per-pair figures (default: 1).")
     return parser.parse_args(argv)
 
 
@@ -905,6 +955,7 @@ def main(argv: list[str] | None = None) -> Path:
         max_total_examples=int(args.max_total_examples),
         generate_visual_examples=not bool(args.no_visual_examples),
         random_seed=int(args.random_seed),
+        workers=int(args.workers),
     )
     return generate_daywise_qc_plots(config)
 

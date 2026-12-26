@@ -239,6 +239,46 @@ def test_qc_pair_renderers_reuse_one_pair_local_volume_load(tmp_path: Path, monk
     assert calls == ["a_red.tif", "a_mask.tif", "b_red.tif", "b_mask.tif"]
 
 
+def test_pair_qc_batches_load_shared_sessions_once_and_match_serial_output(tmp_path: Path, monkeypatch) -> None:
+    match_dir = tmp_path / "match"
+    match_dir.mkdir()
+    mask = np.zeros((7, 20, 24), dtype=np.uint16)
+    mask[3, 4:8, 5:9] = 1
+    mask[3, 10:15, 12:18] = 2
+    sessions = ("a", "b", "c")
+    manifest = []
+    for index, session_id in enumerate(sessions):
+        paths = {name: tmp_path / f"{session_id}_{name}.tif" for name in ("mask", "red")}
+        tifffile.imwrite(paths["mask"], mask, photometric="minisblack")
+        tifffile.imwrite(paths["red"], np.arange(mask.size, dtype=np.uint16).reshape(mask.shape) + index, photometric="minisblack")
+        manifest.append({"session_index": index, "session_id": session_id, "acquisition_date": f"2026-01-0{index + 1}",
+                         "mask_path": str(paths["mask"]), "red_image_path": str(paths["red"])})
+    pd.DataFrame(manifest).to_csv(match_dir / "session_manifest_resolved.csv", index=False)
+    features = extract_roi_features(mask, "a", VoxelSpacing())
+    pd.concat([features.assign(session_id=session_id) for session_id in sessions]).to_csv(match_dir / "roi_features.csv", index=False)
+    (match_dir / "run_log.json").write_text("{}", encoding="utf-8")
+    candidates = pd.DataFrame([
+        {"day_a": day_a, "day_b": day_b, "label_a": label, "label_b": label, "score": .9, "dice": .9,
+         "distance_um": 1., "ambiguity": .1, "high_rule": True, "pair_gap": gap}
+        for day_a, day_b, gap in (("a", "b", 1), ("a", "c", 2), ("b", "c", 1)) for label in (1, 2)
+    ])
+    calls = []
+    real_imread = qc.tifffile.imread
+    monkeypatch.setattr(qc.tifffile, "imread", lambda path: calls.append(Path(path).name) or real_imread(path))
+    outputs = {}
+    for workers in (1, 2):
+        output_dir = tmp_path / f"qc_{workers}"
+        for name in ("pair_examples", "axial_shift", "tables"):
+            (output_dir / name).mkdir(parents=True)
+        paths = qc._generate_spatial_pair_qc(
+            match_dir, output_dir, candidates, [candidates] * 3, dpi=20, include_skip_pairs=True, workers=workers,
+        )
+        files = {path.relative_to(output_dir): path.read_bytes() for path in output_dir.rglob("*") if path.is_file()}
+        outputs[workers] = [path.relative_to(output_dir) for path in paths], files
+    assert sorted(calls) == sorted(f"{session_id}_{name}.tif" for session_id in sessions for name in ("mask", "red"))
+    assert outputs[1] == outputs[2]
+
+
 def test_feature_geometry_matches_mask_geometry_for_irregular_edge_rois() -> None:
     mask = np.zeros((5, 9, 11), dtype=np.uint16)
     mask[0, 0, 0] = 1

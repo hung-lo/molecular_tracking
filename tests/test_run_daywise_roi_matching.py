@@ -308,3 +308,27 @@ def test_cycle_evidence_falls_back_to_qc_valid_support_stage() -> None:
 
     assert evidence_stage == "image_affine"
     assert classified.iloc[0].cycle_category == "new_supported_by_cycle"
+
+
+def test_unusable_red_images_are_reported_per_session(tmp_path: Path) -> None:
+    shape = (9, 40, 40)
+    images = {
+        "good": np.random.default_rng(0).integers(0, 1000, size=shape),
+        "flat": np.full(shape, 7),
+        "small": np.ones((9, 40, 39)),
+    }
+    for name, image in images.items():
+        tifffile.imwrite(tmp_path / f"{name}.tif", image.astype(np.uint16), photometric="minisblack")
+    (tmp_path / "broken.tif").write_bytes(b"not a tiff")
+    reasons = {
+        name: runner._prepare_red_image(path, shape, VoxelSpacing())[2]
+        for name, path in {name: tmp_path / f"{name}.tif" for name in (*images, "broken", "absent")}.items()
+    }
+    assert reasons == {
+        "good": None,
+        "flat": "image_prepare_error",
+        "small": "red_grid_incompatible",
+        "broken": "red_image_load_error",
+        "absent": "red_image_load_error",
+    }
+    assert runner._prepare_red_image(None, shape, VoxelSpacing())[2] == "red_image_missing"

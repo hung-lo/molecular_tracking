@@ -53,6 +53,7 @@ NONSCIENTIFIC_JSON_KEYS = {
     "qc_artifacts",
     "qc_output_dir",
     "resolved_manifest_path",
+    "result_cache",
     "run_finished_utc",
     "run_started_utc",
     "runtime_profile",
@@ -67,16 +68,28 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _normalize_json(value: Any) -> Any:
+def _normalize_json(value: Any, folders: tuple[str, ...]) -> Any:
     if isinstance(value, dict):
         return {
-            key: _normalize_json(item)
+            key: _normalize_json(item, folders)
             for key, item in value.items()
             if key not in NONSCIENTIFIC_JSON_KEYS
         }
     if isinstance(value, list):
-        return [_normalize_json(item) for item in value]
+        return [_normalize_json(item, folders) for item in value]
+    if isinstance(value, str):
+        for folder in folders:
+            value = value.replace(folder, "<output_dir>")
     return value
+
+
+def _load_run_log(path: Path) -> Any:
+    """Read a run log without the parts that only say when, where and how fast it ran."""
+
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    # A folder that was moved or copied still names the place where it was written.
+    folders = {str(path.parent), str(payload.get("output_dir") or path.parent)}
+    return _normalize_json(payload, tuple(sorted(folders, key=len, reverse=True)))
 
 
 def compare_matcher_outputs(reference_dir: str | Path, candidate_dir: str | Path) -> dict[str, Any]:
@@ -127,8 +140,8 @@ def compare_matcher_outputs(reference_dir: str | Path, candidate_dir: str | Path
     reference_log = reference_dir / "run_log.json"
     candidate_log = candidate_dir / "run_log.json"
     if reference_log.exists() and candidate_log.exists():
-        reference_payload = _normalize_json(json.loads(reference_log.read_text(encoding="utf-8")))
-        candidate_payload = _normalize_json(json.loads(candidate_log.read_text(encoding="utf-8")))
+        reference_payload = _load_run_log(reference_log)
+        candidate_payload = _load_run_log(candidate_log)
         log_equal = reference_payload == candidate_payload
         artifact_results.append({
             "artifact": "run_log.json",

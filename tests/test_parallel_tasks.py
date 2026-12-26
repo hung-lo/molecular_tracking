@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import time
 
 import pandas as pd
 import pytest
 
-from parallel_tasks import run_tasks
+from parallel_tasks import BackgroundTask, run_tasks
 from run_matched_roi_quick_view import _tracks_from_raw_table, render_ranked_roi_batch
 from test_run_weekly_matched_output_quick_plots import _build_ranked_fallback_fixture
 
@@ -29,6 +30,36 @@ def test_run_tasks_keeps_order_and_uses_processes_only_when_asked() -> None:
 def test_run_tasks_reports_worker_errors() -> None:
     with pytest.raises(ValueError, match="negative task"):
         run_tasks(_describe, [1, -1], workers=2)
+
+
+def _stop_abruptly(workers: int) -> None:
+    if workers:
+        run_tasks(_leave_worker_running, [0, 1], workers=workers)
+    os._exit(3)
+
+
+def _leave_worker_running(index: int) -> None:
+    """Stop the parent process while this worker, which shares its files, lives on."""
+
+    if index == 0:
+        os.kill(os.getppid(), 9)
+    time.sleep(3)
+
+
+def test_background_task_returns_values_and_raises_errors() -> None:
+    task = BackgroundTask(_describe, 4)
+    assert task.result()[0] == 8 and task.result()[1] != os.getpid()
+    assert BackgroundTask(_describe, 4, background=False).result() == (8, os.getpid())
+    failing = BackgroundTask(_describe, -1)
+    failing.wait()
+    with pytest.raises(ValueError, match="negative task"):
+        failing.result()
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_background_task_reports_a_process_that_was_stopped(workers: int) -> None:
+    with pytest.raises(RuntimeError, match="stopped before it finished"):
+        BackgroundTask(_stop_abruptly, workers).result()
 
 
 def test_ranked_views_do_not_depend_on_worker_count(tmp_path: Path) -> None:

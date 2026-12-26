@@ -58,8 +58,9 @@ synthetic comparison missed it because a one-voxel shift rarely changes the labe
 `warp_labels` now rounds the same way. With a different label in every voxel, three full-size synthetic
 warps (145 million voxels) differ from the baseline in 12 voxels without the rounding and in none with
 it. The same correction removed both differences on the real masks. The five-session synthetic run was
-repeated with the corrected code and still matches the baseline; the full real-data run was not. The
-timings above predate the correction, which adds about 0.05 s per pair.
+repeated with the corrected code and still matches the baseline. So does the ten-session real-data run,
+which was repeated with the merged code (543 s to 175 s). The timings above predate the correction,
+which adds about 0.05 s per pair.
 
 `tests/test_registration_kernels.py` checks the new kernels against scikit-image and SciPy with exact
 equality, including samples at half-voxel boundaries, so running the test suite repeats that check for
@@ -71,6 +72,47 @@ The TV-L1 inner loop was prototyped in PyTorch and gave bit-identical flow on Ap
 0.19 s per warp against 0.31 s for the new CPU version. Each worker process would first have to import
 PyTorch (5 s in this test) and start the GPU, which uses up most of what a run of this size would
 save. No GPU path was added. It has not been measured on an NVIDIA card.
+
+## Second round: reuse and overlapping stages
+
+**Baseline revision:** `ad5787f` (`master` with everything above)
+
+| Change | Where |
+|---|---|
+| Finished session pairs and ROI features are saved and reused by later runs | `matching/result_cache.py` |
+| QC figures and quick plots are drawn in the background while later stages run | `BackgroundTask` in `core/parallel_tasks.py` |
+| Extraction tables are written in parallel | `core/run_daywise_matched_roi_pipeline.py` |
+| Image stacks for ranked views are read in parallel | `plotting/run_matched_roi_quick_view.py` |
+| Per-track summaries work on arrays instead of one small table per track | `core/roi_log_ratio_analysis.py` |
+
+Background stages need more than one worker; with one worker, stages still run in turn.
+
+Full master-pipeline wall time in seconds, for the five synthetic sessions (seven pairs) with 8 workers:
+
+| Run | Pairs calculated | Total |
+|---|---:|---:|
+| Baseline | 7 | 37.3 |
+| First run | 7 | 28.7 |
+| One session added to a four-session run | 2 | 22.5 |
+| Same sessions again | 0 | 13.6 |
+
+A new session adds at most two pairs, however many sessions there already are, so longer series gain
+more from reuse than this example.
+
+All 326 files of each new run were compared with the baseline, with 3 and 8 workers, with an empty, a
+partly filled and a full cache. The only differences were elapsed times, timestamps, versions, worker
+counts, the number of stack reads in the QC profile, and the new cache entries in the logs. The array
+versions of the per-track summaries were also compared with the earlier code on 120 random tables.
+
+An entry is found by the hashes of its input files, its settings, the matching source files and the
+package versions, so a change in any of them leads to a new calculation. Pairs for which a red image
+could not be read, or a registration step failed with an error, are not saved. Entries hold arrays and
+JSON, not pickles. Cached pairs take about 12 to 18 MB each here, and old entries are not removed.
+
+Peak memory was 6.4 GB for the baseline run and 4.2 GB for a run that reused every pair and overlapped
+its later stages.
+
+This round has not been run on real data yet.
 
 ## Limits
 

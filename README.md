@@ -351,7 +351,9 @@ By default, QC findings can be inspected without deleting the matching output. R
 
 For high-ROI datasets, QC indexes accepted graph-source labels once per session pair rather than rescanning all accepted graph edges for each source ROI. In standalone reruns, QC time changed from 447 s to 196 s for Fucci-Tri_4 (2.29× faster) and from 5,208 s to 205 s for Fucci-Tri_7 (25.44× faster). These are observed timings; filesystem cache and system load were not controlled, and the full master pipeline was not rerun. See [the performance report](docs/performance/matching_qc_high_roi_optimization_20261106.md) for methodology, output comparisons, and reproduction steps.
 
-`--pair-workers N` runs matching, QC figures, extraction and ranked views in up to `N` processes. Results do not depend on `N`; each worker needs about 1 GB of memory for 41 × 768 × 1536 stacks. See [the pipeline speedup report](docs/performance/pipeline_speedup_20261226.md).
+`--pair-workers N` runs matching, QC figures, extraction and ranked views in up to `N` processes. Results do not depend on `N`; each worker needs about 1 GB of memory for 41 × 768 × 1536 stacks. With more than one worker, QC figures and quick plots are drawn in the background while later stages run. See [the pipeline speedup report](docs/performance/pipeline_speedup_20261226.md).
+
+The master pipeline saves every finished session pair in `matching_cache`, next to the run folders, and later runs reuse it. Adding a session therefore only calculates the pairs that include it. A pair is calculated again when its masks, red images, spacing, matching settings, matching code or package versions change. Plan for about 20 MB per pair at 7,000 ROIs per session. The folder is never cleaned up automatically, and deleting it is always safe. Use `--match-cache-dir` to put it elsewhere, or `--no-match-cache` to calculate everything again.
 
 The master pipeline also exposes segmentation/trajectory gates, including configurable volume limits, z-depth limits, edge exclusion, track-relative volume checks, minimum usable-session requirements, and internal-gap/coverage rules.
 

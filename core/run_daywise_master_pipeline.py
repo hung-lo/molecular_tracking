@@ -27,6 +27,8 @@ policy. The affine ``balanced`` result is used only to determine agreement.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
+from contextlib import suppress
 import csv
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
@@ -61,8 +63,9 @@ from analysis_paths import get_dataset_analysis_dir, resolve_dataset_dir
 from acquisition_settings_qc import acquisition_settings_qc, acquisition_settings_qc_table, write_acquisition_settings_qc_artifacts
 from project_cli import catalog_path, catalog_spacing, file_sha256, manifest_plan_path, ready_manifest_path, resolve_selection, selected_catalog_rows, selected_mouse_metadata
 from image_registration import DEFAULT_LOCAL_SMOOTHING_UM, DEFAULT_REGISTRATION_MODE, REGISTRATION_MODES
-from parallel_tasks import run_tasks
-from run_daywise_graph_matching import run_daywise_graph_matching
+from daywise_roi_matcher_qc_plots import DaywiseQCPlotConfig, load_matching_qc_inputs
+from parallel_tasks import BackgroundTask, run_tasks
+from run_daywise_graph_matching import record_matching_qc, run_daywise_graph_matching, run_matching_qc
 from run_daywise_matched_roi_pipeline import (
     DaywiseMatchedPipelineConfig,
     run_daywise_matched_roi_pipeline,
@@ -134,6 +137,8 @@ class MasterPipelineConfig:
     trajectory_require_last_session: bool = False
     require_acquisition_settings_consistent: bool = False
     acquisition_settings_rows: tuple[dict[str, Any], ...] = ()
+    reuse_matches: bool = True
+    match_cache_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -634,16 +639,16 @@ def _node_to_track_lookup(tracks: pd.DataFrame) -> dict[tuple[str, int], tuple[s
         for column in tracks.columns
         if column.endswith("_roi") and column not in {"roi", "roi_id"}
     ]
+    owners = [
+        (str(track_uid), int(cluster_id))
+        for track_uid, cluster_id in zip(tracks["track_uid"], tracks["cluster_id"])
+    ]
     lookup: dict[tuple[str, int], tuple[str, int]] = {}
-    for _, row in tracks.iterrows():
-        track_uid = str(row["track_uid"])
-        cluster_id = int(row["cluster_id"])
-        for column in session_columns:
-            value = row.get(column, pd.NA)
-            if pd.isna(value):
-                continue
-            session_id = column[: -len("_roi")]
-            lookup[(session_id, int(value))] = (track_uid, cluster_id)
+    for column in session_columns:
+        session_id = column[: -len("_roi")]
+        labels = tracks[column]
+        for row in np.flatnonzero(labels.notna()):
+            lookup[(session_id, int(labels.iat[row]))] = owners[row]
     return lookup
 
 
@@ -1245,7 +1250,32 @@ def _write_master_summary(
     (run_dir / "SUMMARY.md").write_text("\n".join(lines), encoding="utf-8")
 
 
+def _refresh_match_log_hash(extraction_dir: Path, match_dir: Path) -> None:
+    """QC adds its outcome to the matching log after extraction recorded that log's hash."""
+
+    log_path = extraction_dir / "run_log.json"
+    payload = json.loads(log_path.read_text(encoding="utf-8"))
+    payload["match_run_log_sha256"] = file_sha256(match_dir / "run_log.json")
+    _write_json(log_path, payload)
+
+
+def _timed_call(function: Callable[..., Any], kwargs: dict[str, Any]) -> tuple[Any, float]:
+    start_seconds = time.perf_counter()
+    return function(**kwargs), time.perf_counter() - start_seconds
+
+
 def run_master_pipeline(config: MasterPipelineConfig) -> Path:
+    cleanups: list[Callable[[], None]] = []
+    try:
+        return _run_master_pipeline(config, cleanups)
+    finally:
+        # After an error, let background figures finish instead of leaving them half written.
+        for cleanup in cleanups:
+            with suppress(Exception):
+                cleanup()
+
+
+def _run_master_pipeline(config: MasterPipelineConfig, cleanups: list[Callable[[], None]]) -> Path:
     for name, value in (("xy_um_per_px", config.xy_um_per_px), ("z_um_per_plane", config.z_um_per_plane)):
         if not math.isfinite(float(value)) or float(value) <= 0:
             raise ValueError(f"{name} must be finite and positive")
@@ -1419,7 +1449,6 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         labels = {
             "daywise_affine_roi_matching": "Daywise affine ROI matching",
             "graph_roi_matching": "Graph ROI matching",
-            "matching_qc": "Matching QC",
         }
         stage_durations_seconds[stage_key] = float(duration)
         _log(
@@ -1428,9 +1457,45 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         )
         if stage_key == "daywise_affine_roi_matching":
             _log(start_seconds, "Running graph ROI matching")
-        elif stage_key == "graph_roi_matching" and not config.skip_matching_qc:
-            _log(start_seconds, "Running matching QC")
 
+    workers = int(config.pair_workers)
+    # With one worker every stage runs in turn. With more, figures that nothing else
+    # waits for are drawn in the background while the next stage runs.
+    background = workers > 1
+    qc_task: BackgroundTask | None = None
+
+    def start_matching_qc(qc_config: DaywiseQCPlotConfig) -> None:
+        nonlocal qc_task
+        _log(start_seconds, "Running matching QC" + (" in the background" if background else ""))
+        # The agreement step rewrites some of these tables, so QC gets them as they are now.
+        inputs = load_matching_qc_inputs(match_dir) if background else None
+        qc_task = BackgroundTask(run_matching_qc, qc_config, inputs, background=background)
+        cleanups.append(finish_matching_qc)
+        if not background:
+            finish_matching_qc()
+
+    def finish_matching_qc() -> None:
+        nonlocal qc_task
+        if qc_task is None:
+            return
+        task, qc_task = qc_task, None
+        outcome = task.result()
+        record_matching_qc(match_dir, outcome)
+        stage_durations_seconds["matching_qc"] = float(outcome["seconds"])
+        _log(
+            start_seconds,
+            f"Matching QC {'completed' if outcome['error'] is None else 'failed'} | "
+            f"stage_duration={_format_duration(outcome['seconds'])}",
+        )
+        if config.require_qc_success and outcome["error"] is not None:
+            raise outcome["error"]
+
+    match_cache_dir: Path | None = None
+    if config.reuse_matches:
+        match_cache_dir = (
+            Path(config.match_cache_dir).expanduser().resolve()
+            if config.match_cache_dir else run_dir.parent / "matching_cache"
+        )
     _log(start_seconds, "Running daywise affine ROI matching")
     spacing = VoxelSpacing(
         z_um=float(config.z_um_per_plane),
@@ -1456,6 +1521,8 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         qc_random_seed=int(config.qc_random_seed),
         require_qc_success=bool(config.require_qc_success),
         stage_callback=report_matching_stage,
+        cache_dir=match_cache_dir,
+        qc_starter=start_matching_qc,
     )
 
     agreement_stage_start = time.perf_counter()
@@ -1518,23 +1585,36 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
     )
 
     graph_plot_dir = plots_dir / "graph"
-    if not config.skip_quick_plots:
-        quick_plot_stage_start = time.perf_counter()
-        _log(start_seconds, "Rendering existing matched-output quick plots")
-        build_quick_plots(
-            analysis_dir=extraction_dir,
-            start_date=str(manifest_meta["start_date"]),
-            top_n=int(config.top_n),
-            policy="graph",
-            output_dir=plots_dir,
-        )
-        _log_stage(
+    quick_plot_task: BackgroundTask | None = None
+
+    def finish_quick_plots() -> None:
+        _, seconds = quick_plot_task.result()
+        stage_durations_seconds["matched_output_quick_plots"] = float(seconds)
+        _log(
             start_seconds,
-            quick_plot_stage_start,
-            stage_durations_seconds,
-            "matched_output_quick_plots",
-            "Matched-output quick plots completed",
+            f"Matched-output quick plots completed | stage_duration={_format_duration(seconds)}",
         )
+
+    if not config.skip_quick_plots:
+        _log(
+            start_seconds,
+            "Rendering existing matched-output quick plots" + (" in the background" if background else ""),
+        )
+        quick_plot_task = BackgroundTask(
+            _timed_call,
+            build_quick_plots,
+            dict(
+                analysis_dir=extraction_dir,
+                start_date=str(manifest_meta["start_date"]),
+                top_n=int(config.top_n),
+                policy="graph",
+                output_dir=plots_dir,
+            ),
+            background=background,
+        )
+        cleanups.append(quick_plot_task.wait)
+        if not background:
+            finish_quick_plots()
 
     ranked_roi_views_dir: Path | None = None
     ranked_roi_batch_index: Path | None = None
@@ -1583,6 +1663,15 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         "wrapped_daywise_red_green_fit_panels",
         "Wrapped daywise red-green fit panels completed",
     )
+    if background:
+        if quick_plot_task is not None:
+            finish_quick_plots()
+        if qc_task is not None:
+            try:
+                finish_matching_qc()
+            finally:
+                if not reuse_extraction:
+                    _refresh_match_log_hash(extraction_dir, match_dir)
 
     finished_utc = datetime.now(timezone.utc).isoformat()
     total_seconds = time.perf_counter() - start_seconds
@@ -1606,6 +1695,7 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         "run_dir": str(run_dir),
         "matching_dir": str(match_dir),
         "matching_qc_dir": str(match_dir / "qc"),
+        "matching_cache_dir": str(match_cache_dir) if match_cache_dir is not None else None,
         "extraction_dir": str(extraction_dir),
         "plots_dir": str(plots_dir),
         "wrapped_linear_fit_plot": str(wrapped_plot_path),
@@ -1714,7 +1804,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--pair-workers",
         type=int,
         default=1,
-        help="Worker processes for matching, QC figures, extraction and ranked views (default: 1).",
+        help=(
+            "Worker processes for matching, QC figures, extraction and ranked views (default: 1). "
+            "With more than one, QC and quick plots are drawn while later stages run."
+        ),
     )
     parser.add_argument("--registration-mode", choices=REGISTRATION_MODES, default=DEFAULT_REGISTRATION_MODE)
     parser.add_argument("--registration-smoothing-um", type=float, default=DEFAULT_LOCAL_SMOOTHING_UM)
@@ -1730,6 +1823,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--overwrite", action="store_true")
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument(
+        "--match-cache-dir", default=None,
+        help="Folder with finished session pairs to reuse (default: matching_cache next to the run folders).",
+    )
+    parser.add_argument(
+        "--no-match-cache", action="store_true",
+        help="Calculate every session pair again and save none for later runs.",
+    )
     parser.add_argument("--skip-matching-qc", action="store_true")
     parser.add_argument("--skip-quick-plots", action="store_true")
     parser.add_argument("--skip-ranked-roi-views", action="store_true")
@@ -1846,6 +1947,8 @@ def main(argv: list[str] | None = None) -> Path:
         trajectory_require_last_session=bool(args.trajectory_require_last_session),
         require_acquisition_settings_consistent=bool(args.require_acquisition_settings_consistent),
         acquisition_settings_rows=tuple(selected_rows) if context.mode == "project" else (),
+        reuse_matches=not bool(args.no_match_cache),
+        match_cache_dir=args.match_cache_dir,
     )
     return run_master_pipeline(config)
 

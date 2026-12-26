@@ -6,10 +6,12 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 import argparse
 import json
+import multiprocessing
 import platform
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 from typing import Callable
 
@@ -343,6 +345,42 @@ def _export_json(path: Path, payload: dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def run_matching_qc(config: DaywiseQCPlotConfig, inputs: dict[str, object] | None = None) -> dict[str, object]:
+    """Draw matching QC and report how it went instead of raising."""
+
+    start_seconds = time.perf_counter()
+    error = None
+    try:
+        if inputs is None:
+            generate_matching_qc(config)
+        else:
+            generate_matching_qc(config, inputs)
+    except Exception as exc:
+        error = exc
+        if multiprocessing.parent_process() is not None:
+            # The traceback itself does not survive the trip back to the main process.
+            error.add_note(traceback.format_exc())
+    return {"error": error, "seconds": float(time.perf_counter() - start_seconds)}
+
+
+def record_matching_qc(output_dir: str | Path, outcome: dict[str, object]) -> None:
+    """Add the QC outcome to the matching run log."""
+
+    log_path = Path(output_dir) / "run_log.json"
+    payload = json.loads(log_path.read_text(encoding="utf-8"))
+    error, seconds = outcome["error"], float(outcome["seconds"])
+    payload["qc_status"] = "completed" if error is None else "failed"
+    if error is not None:
+        payload["qc_error_type"] = type(error).__name__
+        payload["qc_error"] = str(error)
+        payload["warnings"] = [*payload.get("warnings", []), "qc_failed"]
+    profile = payload.setdefault("runtime_profile", {})
+    profile["matching_qc_wall_seconds"] = seconds
+    profile["matcher_total_wall_seconds"] = float(profile.get("matcher_total_wall_seconds", 0.0)) + seconds
+    _export_json(log_path, payload)
+    print(f"[{format_duration_seconds(seconds)}] Matching QC {payload['qc_status']}", flush=True)
+
+
 def run_daywise_graph_matching(
     manifest_path: str | Path,
     output_dir: str | Path,
@@ -365,7 +403,16 @@ def run_daywise_graph_matching(
     qc_random_seed: int = 0,
     require_qc_success: bool = False,
     stage_callback: Callable[[str, float], None] | None = None,
+    cache_dir: str | Path | None = None,
+    qc_starter: Callable[[DaywiseQCPlotConfig], None] | None = None,
 ) -> Path:
+    """Match sessions, then build graph tracks and QC.
+
+    ``cache_dir`` reuses finished pairs, see :func:`run_daywise_roi_matching`. With
+    ``qc_starter``, QC is handed to that function instead of being drawn here; the caller
+    then finishes it with :func:`run_matching_qc` and :func:`record_matching_qc`.
+    """
+
     workflow_start_seconds = time.perf_counter()
     manifest_path = Path(manifest_path).resolve()
     output_dir = Path(output_dir).resolve()
@@ -397,6 +444,7 @@ def run_daywise_graph_matching(
         qc_max_total_examples=qc_max_total_examples,
         qc_random_seed=qc_random_seed,
         require_qc_success=require_qc_success,
+        cache_dir=cache_dir,
     )
     affine_run_log_payload = json.loads((output_dir / "run_log.json").read_text(encoding="utf-8"))
     affine_matcher_git_commit = _affine_git_commit_from_log(affine_run_log_payload)
@@ -616,44 +664,29 @@ def run_daywise_graph_matching(
     print(f"[{format_duration_seconds(graph_total_wall_seconds)}] Graph ROI matching completed", flush=True)
 
     if not skip_qc:
-        qc_dir = qc_output_path
-        qc_start_seconds = time.perf_counter()
-        try:
-            generate_matching_qc(
-                DaywiseQCPlotConfig(
-                    match_dir=output_dir,
-                    output_dir=qc_dir,
-                    sample_limit=int(qc_max_examples),
-                    review_seed=int(qc_random_seed),
-                    include_skip_pairs=True,
-                    image_format=str(qc_image_format),
-                    dpi=int(qc_dpi),
-                    max_examples_per_category=int(qc_max_examples),
-                    max_total_examples=int(qc_max_total_examples),
-                    generate_visual_examples=True,
-                    random_seed=int(qc_random_seed),
-                    workers=pair_workers,
-                )
-            )
-        except Exception as exc:
-            run_log_payload["qc_status"] = "failed"
-            run_log_payload["qc_error_type"] = type(exc).__name__
-            run_log_payload["qc_error"] = str(exc)
-            warnings.append("qc_failed")
-            if require_qc_success:
-                raise
+        qc_config = DaywiseQCPlotConfig(
+            match_dir=output_dir,
+            output_dir=qc_output_path,
+            sample_limit=int(qc_max_examples),
+            review_seed=int(qc_random_seed),
+            include_skip_pairs=True,
+            image_format=str(qc_image_format),
+            dpi=int(qc_dpi),
+            max_examples_per_category=int(qc_max_examples),
+            max_total_examples=int(qc_max_total_examples),
+            generate_visual_examples=True,
+            random_seed=int(qc_random_seed),
+            workers=pair_workers,
+        )
+        if qc_starter is not None:
+            qc_starter(qc_config)
         else:
-            run_log_payload["qc_status"] = "completed"
-            run_log_payload["qc_output_dir"] = str(qc_dir)
-        finally:
-            qc_duration_seconds = float(time.perf_counter() - qc_start_seconds)
-            runtime_profile["matching_qc_wall_seconds"] = qc_duration_seconds
-            runtime_profile["matcher_total_wall_seconds"] = float(time.perf_counter() - workflow_start_seconds)
-            _export_json(output_dir / "run_log.json", run_log_payload)
+            outcome = run_matching_qc(qc_config)
+            record_matching_qc(output_dir, outcome)
             if stage_callback is not None:
-                stage_callback("matching_qc", qc_duration_seconds)
-            status = "completed" if run_log_payload["qc_status"] == "completed" else "failed"
-            print(f"[{format_duration_seconds(qc_duration_seconds)}] Matching QC {status}", flush=True)
+                stage_callback("matching_qc", outcome["seconds"])
+            if require_qc_success and outcome["error"] is not None:
+                raise outcome["error"]
     return baseline_output_dir
 
 
@@ -669,6 +702,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--registration-smoothing-um", type=float, default=DEFAULT_LOCAL_SMOOTHING_UM, help="Local registration smoothing scale in micrometers.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite an existing output directory.")
     parser.add_argument("--resume", action="store_true", help="Reuse a prior exact-matching output directory when possible.")
+    parser.add_argument("--cache-dir", default=None, help="Folder with finished pairs to reuse; new pairs are added to it.")
     parser.add_argument("--skip-qc", action="store_true", help="Skip automatic QC generation after graph matching.")
     parser.add_argument("--qc-output-dir", default=None, help="Directory for automatic QC outputs.")
     parser.add_argument("--qc-image-format", default="png", help="Image format for QC figures.")
@@ -703,6 +737,7 @@ def main(argv: list[str] | None = None) -> Path:
         qc_max_total_examples=int(args.qc_max_total_examples),
         qc_random_seed=int(args.qc_random_seed),
         require_qc_success=bool(args.require_qc_success),
+        cache_dir=args.cache_dir,
     )
     print(f"output_dir={output_dir}", flush=True)
     return output_dir

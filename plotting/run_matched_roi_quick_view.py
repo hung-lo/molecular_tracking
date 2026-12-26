@@ -328,6 +328,34 @@ def _feature_batch_ready(specs, tracks_by_uid, sessions, features, padding):
     return True
 
 
+def _load_session_crops(task):
+    """Read one session's stacks once and cut out every requested ROI."""
+
+    mask_path, red_path, green_path, requests, offsets, z_radius = task
+    mask = tifffile.imread(mask_path)
+    red = tifffile.imread(red_path)
+    green = tifffile.imread(green_path)
+    crops = []
+    for info, height, width in requests:
+        day = []
+        if info is not None:
+            label, z0, yc, xc = info
+            valid_z_indices = set(select_render_z_indices(z0, mask.shape[0], z_radius))
+            for offset in offsets:
+                requested_z = z0 + offset
+                if requested_z not in valid_z_indices:
+                    rc = np.zeros((height, width), dtype=float)
+                    gc = np.zeros((height, width), dtype=float)
+                    mc = np.zeros((height, width), dtype=np.uint8)
+                else:
+                    rc = extract_centered_crop_with_padding(red[requested_z], center_y=yc, center_x=xc, height=height, width=width)
+                    gc = extract_centered_crop_with_padding(green[requested_z], center_y=yc, center_x=xc, height=height, width=width)
+                    mc = extract_centered_crop_with_padding((mask[requested_z] == label).astype(np.uint8), center_y=yc, center_x=xc, height=height, width=width)
+                day.append((rc, gc, mc, offset, requested_z not in valid_z_indices))
+        crops.append(day)
+    return crops
+
+
 def _render_ranked_feature_batch(*, specs, tracks_by_uid, sessions, features, z_radius, crop_padding_px, min_crop_size_px, lut_low_percentile, lut_high_percentile, workers=1):
     started = time.perf_counter()
     unique_uids = list(dict.fromkeys(str(track_uid) for track_uid, _ in specs))
@@ -355,32 +383,21 @@ def _render_ranked_feature_batch(*, specs, tracks_by_uid, sessions, features, z_
 
     offsets = tuple(range(z_radius, -z_radius - 1, -1))
     load_started = time.perf_counter()
-    for session_index, (_, session) in enumerate(sessions.iterrows()):
-        session_id = str(session.session_id)
-        mask = tifffile.imread(session.mask_path)
-        red = tifffile.imread(session.red_image_path)
-        green = tifffile.imread(session.green_image_path)
-        for state in states.values():
-            info = state["loaded"][session_index][4]
-            day = []
-            if info is not None:
-                label, z0, yc, xc = info
-                valid_z_indices = set(select_render_z_indices(z0, mask.shape[0], z_radius))
-                for offset in offsets:
-                    requested_z = z0 + offset
-                    if requested_z not in valid_z_indices:
-                        rc = np.zeros((state["height"], state["width"]), dtype=float)
-                        gc = np.zeros((state["height"], state["width"]), dtype=float)
-                        mc = np.zeros((state["height"], state["width"]), dtype=np.uint8)
-                    else:
-                        rc = extract_centered_crop_with_padding(red[requested_z], center_y=yc, center_x=xc, height=state["height"], width=state["width"])
-                        gc = extract_centered_crop_with_padding(green[requested_z], center_y=yc, center_x=xc, height=state["height"], width=state["width"])
-                        mc = extract_centered_crop_with_padding((mask[requested_z] == label).astype(np.uint8), center_y=yc, center_x=xc, height=state["height"], width=state["width"])
-                        state["reds"].append(rc.ravel())
-                        state["greens"].append(gc.ravel())
-                    day.append((rc, gc, mc, offset, requested_z not in valid_z_indices))
-            state["prepared"][session_index] = day
-        del mask, red, green
+    crops_by_session = run_tasks(_load_session_crops, [
+        (
+            session.mask_path, session.red_image_path, session.green_image_path,
+            [(state["loaded"][index][4], state["height"], state["width"]) for state in states.values()],
+            offsets, z_radius,
+        )
+        for index, (_, session) in enumerate(sessions.iterrows())
+    ], workers)
+    for index, session_crops in enumerate(crops_by_session):
+        for state, day in zip(states.values(), session_crops):
+            state["prepared"][index] = day
+            for red_crop, green_crop, _, _, missing in day:
+                if not missing:
+                    state["reds"].append(red_crop.ravel())
+                    state["greens"].append(green_crop.ravel())
     prepare_seconds = time.perf_counter() - load_started
     render_started = time.perf_counter()
     run_tasks(_render_track_task, [

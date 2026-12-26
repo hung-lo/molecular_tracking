@@ -618,6 +618,63 @@ def _synthetic_master_config(tmp_path: Path, **overrides: object) -> MasterPipel
     })
 
 
+def test_background_stages_give_the_same_files_as_running_in_turn(tmp_path: Path) -> None:
+    config = _synthetic_master_config(
+        tmp_path, skip_matching_qc=False, skip_quick_plots=False, skip_ranked_roi_views=False, qc_dpi=40)
+    in_turn = master.run_master_pipeline(replace(config, run_name="in_turn", reuse_matches=False))
+    assert not (tmp_path / "runs" / "matching_cache").exists()
+    overlapped = master.run_master_pipeline(replace(config, run_name="overlapped", pair_workers=2))
+
+    files = [
+        {path.relative_to(folder): path for path in folder.rglob("*") if path.is_file()}
+        for folder in (in_turn, overlapped)
+    ]
+    assert files[0].keys() == files[1].keys()
+    for name, path in files[0].items():
+        if name.suffix == ".csv" and not name.name.startswith("pairwise_summary"):  # these hold run times
+            texts = [
+                file.read_text(encoding="utf-8").replace(str(folder), "")
+                for file, folder in ((path, in_turn), (files[1][name], overlapped))
+            ]
+            assert texts[0] == texts[1], name
+    for folder in (in_turn, overlapped):
+        log_path = folder / "matching" / "run_log.json"
+        log = json.loads(log_path.read_text(encoding="utf-8"))
+        assert log["qc_status"] == "completed" and "graph_affine_agreement" in log
+        extraction_log = json.loads((folder / "extraction" / "run_log.json").read_text(encoding="utf-8"))
+        assert extraction_log["match_run_log_sha256"] == master.file_sha256(log_path)
+    durations = [
+        json.loads((folder / "run_manifest.json").read_text(encoding="utf-8"))["stage_durations_seconds"]
+        for folder in (in_turn, overlapped)
+    ]
+    assert durations[0].keys() == durations[1].keys() >= {"matching_qc", "matched_output_quick_plots"}
+
+
+def test_background_qc_failure_is_recorded_and_raised_only_when_required(tmp_path: Path) -> None:
+    config = _synthetic_master_config(tmp_path, skip_matching_qc=False, qc_dpi=-1, pair_workers=2)
+    run_dir = master.run_master_pipeline(config)
+    log = json.loads((run_dir / "matching" / "run_log.json").read_text(encoding="utf-8"))
+    assert log["qc_status"] == "failed" and log["qc_error"] and "qc_failed" in log["warnings"]
+    with pytest.raises(Exception) as raised:
+        master.run_master_pipeline(replace(config, run_name="strict", require_qc_success=True))
+    assert type(raised.value).__name__ == log["qc_error_type"]
+
+
+def test_background_qc_is_finished_when_a_later_stage_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _synthetic_master_config(tmp_path, skip_matching_qc=False, qc_dpi=40, pair_workers=2)
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("extraction failed")
+
+    monkeypatch.setattr(master, "run_daywise_matched_roi_pipeline", fail)
+    with pytest.raises(ValueError, match="extraction failed"):
+        master.run_master_pipeline(config)
+    log = json.loads((tmp_path / "runs" / "run" / "matching" / "run_log.json").read_text(encoding="utf-8"))
+    assert log["qc_status"] == "completed"
+
+
 def test_resume_reuses_extraction_only_for_the_same_settings_and_tracks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

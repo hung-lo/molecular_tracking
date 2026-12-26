@@ -60,6 +60,21 @@ def test_label_warp_matches_general_resampling(dtype) -> None:
     np.testing.assert_array_equal(result, expected)
 
 
+@pytest.mark.parametrize("angle", [0.0, 0.04])
+def test_label_warp_picks_the_same_voxel_at_half_voxel_boundaries(angle) -> None:
+    shape, step = (6, 50, 70), 4
+    # A label per voxel shows every sampling difference; larger ROIs hide most of them.
+    labels = np.arange(1, np.prod(shape) + 1, dtype=np.uint32).reshape(shape)
+    rng = np.random.default_rng(4)
+    halves = (rng.integers(-3, 4, size=(3, 6, 13, 18)) + 0.5).astype(np.float32) / step
+    flow = np.where(rng.random(halves.shape) < 0.5, halves, np.nextafter(halves, np.float32(0)))
+    matrix = np.array([[1, 0, 0], [0, np.cos(angle), -np.sin(angle)], [0, np.sin(angle), np.cos(angle)]])
+    transform = ImageTransform(matrix, np.zeros(3), flow=flow, flow_step=[1, step, step])
+    result = warp_volume(labels, transform, shape, order=0)
+    expected = warp_volume(labels.astype(float), transform, shape, order=0)
+    np.testing.assert_array_equal(result, expected)
+
+
 def test_overlap_table_counts_every_label_pair() -> None:
     rng = np.random.default_rng(3)
     mask_a, mask_b = rng.integers(0, 6, size=(2, 4, 15, 17))

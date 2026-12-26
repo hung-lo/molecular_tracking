@@ -273,7 +273,9 @@ def warp_labels(labels, matrix, offset, flow, flow_step, shape):
                         line = plane[axis][index[rows]] * weight[rows, None]
                         moved = moved + line[:, x_low] * x_low_weight
                         moved += line[:, x_high] * x_high_weight
-                moved *= flow_step[axis]
+                # map_coordinates returns float32 for a float32 flow. Without the same rounding,
+                # a sample next to a half-voxel boundary can land on the neighboring voxel.
+                moved = moved.astype(flow.dtype).astype(float) * flow_step[axis]
                 moved += base
                 moved -= offset[axis]
                 point.append(moved)

@@ -41,14 +41,29 @@ at once the gain is smaller, because they compete for memory bandwidth.
 
 ## Output equivalence
 
-Every file of both runs was compared with the baseline: CSV files byte by byte, transforms array by
-array and figures pixel by pixel, using the same Matplotlib backend. The only differences were elapsed
-times (including the `elapsed_sec` column and its histogram in the three `pairwise_summary_*.png`
-figures), timestamps, run names, worker counts and code versions. The synthetic images do not cover
-everything real data can contain, so one comparison on a real run is still worthwhile.
+**Synthetic data.** Every file of both runs was compared with the baseline: CSV files byte by byte,
+transforms array by array and figures pixel by pixel, using the same Matplotlib backend. The only
+differences were elapsed times (including the `elapsed_sec` column and its histogram in the three
+`pairwise_summary_*.png` figures), timestamps, run names, worker counts and code versions.
+
+**Real data.** A ten-session run on a workstation, with 8 workers for both versions, was 3.1 times as
+fast as the baseline (543 s to 176 s). Transforms, tracks, accepted graph edges and extraction tables
+were identical. Two candidate pairs had slightly different overlap scores, by at most 0.001 in Dice.
+
+The cause was a rounding step missing from the first version of `warp_labels` (`0444ba2`).
+`scipy.ndimage.map_coordinates` returns float32 for a float32 displacement field, while the new code
+kept full precision, so a sample next to a half-voxel boundary could read the neighboring voxel. The
+synthetic comparison missed it because a one-voxel shift rarely changes the label inside a large ROI.
+
+`warp_labels` now rounds the same way. With a different label in every voxel, three full-size synthetic
+warps (145 million voxels) differ from the baseline in 12 voxels without the rounding and in none with
+it. The same correction removed both differences on the real masks. The five-session synthetic run was
+repeated with the corrected code and still matches the baseline; the full real-data run was not. The
+timings above predate the correction, which adds about 0.05 s per pair.
 
 `tests/test_registration_kernels.py` checks the new kernels against scikit-image and SciPy with exact
-equality, so running the test suite repeats that check for the installed library versions.
+equality, including samples at half-voxel boundaries, so running the test suite repeats that check for
+the installed library versions.
 
 ## GPU
 
@@ -59,6 +74,6 @@ save. No GPU path was added. It has not been measured on an NVIDIA card.
 
 ## Limits
 
-- All measurements use synthetic data on an Apple M5 laptop with local storage. Times on another
-  computer, and with slower disks, will differ.
+- Except for the real-data run, all measurements use synthetic data on an Apple M5 laptop with local
+  storage. Times on another computer, and with slower disks, will differ.
 - Plan for about 1 GB of memory per worker process at 41 × 768 × 1536 voxels, plus 1.3 GB for the main process.

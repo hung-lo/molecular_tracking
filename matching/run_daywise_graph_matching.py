@@ -320,6 +320,25 @@ def _restore_cycle_supported_graph_matches(
     return result
 
 
+def _attach_transform_provenance(
+    graph_matches: pd.DataFrame,
+    transform_row: pd.Series,
+) -> pd.DataFrame:
+    """Record the pair transform on graph matches, as the affine policies do.
+
+    Graph matches are rebuilt from the candidate table, which has no transform
+    columns. Track building needs them to flag transform-fallback edges.
+    """
+
+    output = graph_matches.copy()
+    output["transform_method"] = str(transform_row["method"])
+    fallback_reason = transform_row["fallback_reason"]
+    output["transform_fallback_reason"] = None if pd.isna(fallback_reason) else str(fallback_reason)
+    output["transform_residual_median_um"] = transform_row["residual_median_um"]
+    output["transform_residual_p95_um"] = transform_row["residual_p95_um"]
+    return output
+
+
 def _export_json(path: Path, payload: dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -399,7 +418,11 @@ def run_daywise_graph_matching(
     pairwise_candidates = _load_csv(output_dir / "pairwise_candidates.csv")
     pairwise_high = _load_csv(output_dir / "pairwise_matches_high.csv")
     pairwise_balanced = _load_csv(output_dir / "pairwise_matches_balanced.csv")
-    pairwise_registration_qc = _load_csv(output_dir / "pairwise_registration_qc.csv")
+    pairwise_registration_qc = (
+        _load_csv(output_dir / "pairwise_registration_qc.csv")
+        if registration_mode != "legacy"
+        else pd.DataFrame()
+    )
 
     if pairwise_candidates.empty:
         raise FileNotFoundError("Graph runner requires pairwise_candidates.csv from the baseline run.")
@@ -474,12 +497,24 @@ def run_daywise_graph_matching(
     graph_results = [
         _restore_cycle_supported_graph_matches(
             result,
-            baseline_matches=pairwise_balanced_by_pair[(str(result.summary["day_a"]), str(result.summary["day_b"]))],
+            # A pair with no balanced matches has no entry in the grouped table.
+            baseline_matches=pairwise_balanced_by_pair.get(
+                (str(result.summary["day_a"]), str(result.summary["day_b"])),
+                pairwise_balanced.iloc[0:0],
+            ),
             pairwise_balanced_by_pair=pairwise_balanced_by_pair,
             ordered_sessions=ordered_sessions,
         )
         for result in graph_results
     ]
+    transform_rows_by_pair = {
+        (str(row["day_a"]), str(row["day_b"])): row for _, row in pairwise_transforms.iterrows()
+    }
+    for result in graph_results:
+        pair_key = (str(result.summary["day_a"]), str(result.summary["day_b"]))
+        result.graph_matches = _attach_transform_provenance(
+            result.graph_matches, transform_rows_by_pair[pair_key]
+        )
     graph_pair_tables = {
         (result.summary["day_a"], result.summary["day_b"]): result.graph_matches
         for result in graph_results

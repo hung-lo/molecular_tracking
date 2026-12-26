@@ -18,3 +18,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=7.0"]
+
+[tool.setuptools]
+# Scripts import from this checkout via sys.path; installing only adds dependencies.
+packages = []

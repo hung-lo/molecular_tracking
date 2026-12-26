@@ -55,6 +55,7 @@ from image_registration import (
 )
 from daywise_roi_matcher_qc_plots import DaywiseQCPlotConfig, generate_matching_qc
 from roi_track_graph import (
+    LOCAL_FIELD_NO_GAIN_REASON,
     build_cycle_consistency_tables,
     build_track_length_summary_table,
     build_tracks_from_pair_tables,
@@ -411,7 +412,7 @@ def _match_pair_task(task):
                                                                     **correspondence_changes(legacy.balanced_matches,local_result.balanced_matches)}
                                                         local_reasons = guard_reasons(local_qc,baseline)
                                                         if local_qc["heldout_ncc"] < affine_qc["heldout_ncc"]+.005:
-                                                            local_reasons.append("local_field_has_no_meaningful_image_gain")
+                                                            local_reasons.append(LOCAL_FIELD_NO_GAIN_REASON)
                                                     except expected_registration_errors:
                                                         bundle["qc"]["image_affine_local"] = _registration_failure_qc(
                                                             "image_affine_local", "local_qc_error")
@@ -633,6 +634,54 @@ def _export_json(path: Path, payload: dict[str, object]) -> None:
     path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
 
 
+def _remove_superseded_outputs(output_dir: Path) -> None:
+    """Drop earlier-run files that an overwrite would otherwise leave behind.
+
+    Registration tables and transforms are only written by the image-registration
+    modes, so a later ``legacy`` run would pick up the old ones. The run log is
+    written last; removing it first keeps an interrupted overwrite from passing
+    the resume check.
+    """
+
+    for name in (
+        "run_log.json",
+        "pairwise_registration_qc.csv",
+        "pairwise_registration_identity_conflicts.csv",
+    ):
+        (output_dir / name).unlink(missing_ok=True)
+    for transform_path in (output_dir / "registration_transforms").glob("pair_*.npz"):
+        transform_path.unlink()
+
+
+def validate_matching_settings(
+    *,
+    max_pair_gap: int,
+    pair_workers: int,
+    registration_mode: str,
+    registration_smoothing_um: float,
+) -> tuple[int, int, str, float]:
+    """Check and normalize the matching settings that need no input files."""
+
+    try:
+        max_pair_gap_value = float(max_pair_gap)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("--max-pair-gap must be either 1 or 2.") from exc
+    if max_pair_gap_value not in {1.0, 2.0}:
+        raise ValueError("--max-pair-gap must be either 1 or 2.")
+    if int(pair_workers) < 1:
+        raise ValueError("--pair-workers must be at least 1.")
+    if str(registration_mode) not in REGISTRATION_MODES:
+        raise ValueError(f"registration_mode must be one of {REGISTRATION_MODES}.")
+    if not np.isfinite(registration_smoothing_um) or float(registration_smoothing_um) < 5:
+        raise ValueError("registration_smoothing_um must be finite and >=5.")
+    return (
+        int(max_pair_gap_value),
+        int(pair_workers),
+        str(registration_mode),
+        float(registration_smoothing_um),
+    )
+
+
 def _existing_output_matches(
     output_dir: Path,
     expected_fingerprint: dict[str, object],
@@ -671,28 +720,17 @@ def run_daywise_roi_matching(
     """Run daywise ROI matching and export all canonical outputs."""
 
     workflow_start_seconds = time.perf_counter()
+    run_started_utc = datetime.now(timezone.utc).isoformat()
     manifest_path = Path(manifest_path).resolve()
     output_dir = Path(output_dir).resolve()
-    try:
-        max_pair_gap_value = float(max_pair_gap)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("--max-pair-gap must be either 1 or 2.") from exc
-    if not max_pair_gap_value.is_integer():
-        raise ValueError("--max-pair-gap must be either 1 or 2.")
-    max_pair_gap = int(max_pair_gap_value)
-    if max_pair_gap not in {1, 2}:
-        raise ValueError("--max-pair-gap must be either 1 or 2.")
-    if int(pair_workers) < 1:
-        raise ValueError("--pair-workers must be at least 1.")
-    pair_workers = int(pair_workers)
+    max_pair_gap, pair_workers, registration_mode, registration_smoothing_um = validate_matching_settings(
+        max_pair_gap=max_pair_gap,
+        pair_workers=pair_workers,
+        registration_mode=registration_mode,
+        registration_smoothing_um=registration_smoothing_um,
+    )
     spacing = spacing or VoxelSpacing()
     params = params or AffineOverlapParams()
-    registration_mode = str(registration_mode)
-    if registration_mode not in REGISTRATION_MODES:
-        raise ValueError(f"registration_mode must be one of {REGISTRATION_MODES}.")
-    if not np.isfinite(registration_smoothing_um) or float(registration_smoothing_um) < 5:
-        raise ValueError("registration_smoothing_um must be finite and >=5.")
-    registration_smoothing_um = float(registration_smoothing_um)
 
     stage_start_seconds = time.perf_counter()
     records = load_session_manifest(manifest_path)
@@ -733,6 +771,7 @@ def run_daywise_roi_matching(
             raise FileExistsError(
                 f"Output directory already exists: {output_dir}. Use --overwrite or --resume."
             )
+        _remove_superseded_outputs(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     qc_dir = output_dir / "qc"
     qc_dir.mkdir(parents=True, exist_ok=True)
@@ -990,7 +1029,7 @@ def run_daywise_roi_matching(
 
     run_log_payload = {
         "algorithm_version": MATCHER_ALGORITHM_VERSION,
-        "run_started_utc": datetime.now(timezone.utc).isoformat(),
+        "run_started_utc": run_started_utc,
         "run_finished_utc": None,
         "manifest_path": str(manifest_path),
         "manifest_sha256": manifest_hash,

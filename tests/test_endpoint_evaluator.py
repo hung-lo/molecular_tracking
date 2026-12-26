@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import endpoint_evaluator
 from affine_overlap_matcher import RestrictedTransform, VoxelSpacing
@@ -200,6 +201,7 @@ def test_selected_stage_must_match_saved_transform(tmp_path: Path) -> None:
         raise AssertionError("mismatched selected and saved transform stages were accepted")
 
 
+@pytest.mark.filterwarnings("error")
 def test_dropout_join_uses_composite_key_and_preserves_endpoint_order(tmp_path: Path, monkeypatch) -> None:
     endpoints = pd.DataFrame([
         {"endpoint_id": "missing", "end_session_id": "s9", "end_session_index": 9,

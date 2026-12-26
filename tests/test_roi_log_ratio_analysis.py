@@ -320,6 +320,19 @@ def test_green_values_can_be_normalized_to_day0() -> None:
     assert np.isclose(roi1_day2["green_normalized_to_day0"], 0.125)
 
 
+def test_day0_normalization_does_not_substitute_a_later_day() -> None:
+    metrics = pd.DataFrame({
+        "roi_id": [1, 1, 1, 2, 2, 3, 3],
+        "day": [0, 1, 2, 1, 2, 0, 1],
+        "green": [np.nan, 50.0, 100.0, 50.0, 100.0, 20.0, 40.0],
+    })
+
+    normalized = add_day0_normalized_column(metrics, source_column="green").set_index(["roi_id", "day"])
+
+    assert normalized.loc[[1, 2], ["green_day0", "green_normalized_to_day0"]].isna().all().all()
+    assert normalized.loc[3, "green_normalized_to_day0"].tolist() == [1.0, 2.0]
+
+
 def test_channel_dark_correction_uses_expected_mapping_without_clipping() -> None:
     raw_table = pd.DataFrame(
         {
@@ -1016,6 +1029,30 @@ def test_trajectory_classifier_marks_oscillatory_roi() -> None:
 
     assert classified.iloc[0]["trajectory_category"] == "oscillatory"
     assert classified.iloc[0]["significant_sign_change_count"] >= 2
+
+
+def test_trajectory_classifier_ignores_missing_days() -> None:
+    nan = float("nan")
+    deltas = {
+        1: [0.0, nan, 2.5, 3.0],
+        2: [0.0, -0.5, -0.9, nan],
+        3: [0.0, nan, 0.05, 0.1],
+        4: [0.0, nan, nan, nan],
+        5: [nan, nan, nan, nan],
+    }
+    roi_metrics = pd.DataFrame([
+        {"roi_id": roi_id, "day": day, "delta_log2_green_over_red": value}
+        for roi_id, values in deltas.items()
+        for day, value in enumerate(values)
+    ])
+
+    classified = classify_roi_log_ratio_trajectories(roi_metrics).set_index("roi_id")
+
+    assert classified["trajectory_category"].to_dict() == {
+        1: "mostly_up", 2: "mostly_down", 3: "stable",
+        4: "insufficient_data", 5: "insufficient_data",
+    }
+    assert classified.loc[2, "final_delta_log2_green_over_red"] == -0.9
 
 
 def test_roi_crop_panel_helper_returns_expected_bounds() -> None:

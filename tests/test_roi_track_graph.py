@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from roi_track_graph import build_cycle_consistency_tables, build_tracks_from_pair_tables, summarize_track_cycle_metadata
 
@@ -51,6 +52,33 @@ def test_build_tracks_preserves_singletons_and_deterministic_ids() -> None:
     assert int((tracks["n_days_present"] == 1).sum()) == 3
     assert tracks["d0_roi"].dtype.name == "Int64"
     assert set(edges["accepted_for_track"].tolist()) == {True}
+
+
+@pytest.mark.parametrize(
+    ("reason", "flagged"),
+    [
+        (None, False),
+        (float("nan"), False),
+        ("local_field_has_no_meaningful_image_gain", False),
+        ("image_similarity_decreased;local_field_has_no_meaningful_image_gain", True),
+        ("local_registration_error", True),
+        ("insufficient_seeds", True),
+    ],
+)
+def test_only_real_transform_fallbacks_require_review(reason: object, flagged: bool) -> None:
+    pair_table = _edge_table(1, 11)
+    pair_table["transform_fallback_reason"] = pd.Series([reason], dtype=object)
+
+    tracks, edges = build_tracks_from_pair_tables(
+        ["d0", "d1"], {"d0": _features([1]), "d1": _features([11])}, {("d0", "d1"): pair_table}, match_policy="graph"
+    )
+
+    track = tracks.iloc[0]
+    assert bool(track["contains_transform_fallback_edge"]) is flagged
+    assert bool(track["review_required"]) is flagged
+    assert track["review_reasons"] == ("transform_fallback" if flagged else "")
+    if isinstance(reason, str):
+        assert edges["transform_fallback_reason"].tolist() == [reason]
 
 
 def test_cycle_consistency_metadata_flags_conflict() -> None:

@@ -1483,6 +1483,8 @@ def build_endpoint_observability_tables(
             (str(evidence["source_session_id"]), _int(evidence["source_label"], -1)): evidence
             for _, evidence in mechanism.iterrows()
         }
+        for column in ("next_assessable", "next_primary_outcome", "intermediate_session_mechanism_category"):
+            audit[column] = pd.Series(np.nan, index=audit.index, dtype=object)
         for index, row in audit.iterrows():
             key = (str(row["endpoint_session_id"]), _int(row["endpoint_roi_label"], -1))
             evidence = mechanism_by_source.get(key)

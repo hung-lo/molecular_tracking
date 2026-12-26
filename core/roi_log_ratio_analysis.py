@@ -344,6 +344,7 @@ def add_day0_normalized_column(
     source_column: str,
     baseline_column_name: str | None = None,
     normalized_column_name: str | None = None,
+    baseline_day: int = 0,
 ) -> pd.DataFrame:
     """Add per-ROI day-0 baseline and day-0-normalized versions of a metric.
 
@@ -359,15 +360,18 @@ def add_day0_normalized_column(
     normalized_column_name : str or None, default=None
         Optional name for the normalized column. When omitted, the name
         ``<source_column>_normalized_to_day0`` is used.
+    baseline_day : int, default=0
+        Value in the ``day`` column that supplies the baseline.
 
     Returns
     -------
     pandas.DataFrame
-        Copy of ``roi_metrics`` with added baseline and normalized columns. When
-        the day-0 baseline is zero, the normalized value is reported as ``NaN``.
+        Copy of ``roi_metrics`` with added baseline and normalized columns. The
+        normalized value is ``NaN`` when the day-0 baseline is missing or not
+        positive; a later day is never substituted for day 0.
     """
 
-    required_columns = {"roi_id", source_column}
+    required_columns = {"roi_id", "day", source_column}
     missing_columns = required_columns.difference(roi_metrics.columns)
     if missing_columns:
         missing_str = ", ".join(sorted(missing_columns))
@@ -377,7 +381,12 @@ def add_day0_normalized_column(
     normalized_column_name = normalized_column_name or f"{source_column}_normalized_to_day0"
 
     output = roi_metrics.copy().sort_values(["roi_id", "day"]).reset_index(drop=True)
-    output[baseline_column_name] = output.groupby("roi_id")[source_column].transform("first")
+    baseline = (
+        output.loc[output["day"].eq(baseline_day)]
+        .drop_duplicates("roi_id")
+        .set_index("roi_id")[source_column]
+    )
+    output[baseline_column_name] = output["roi_id"].map(baseline)
     output[normalized_column_name] = np.where(
         output[baseline_column_name] > 0,
         output[source_column] / output[baseline_column_name],
@@ -1178,7 +1187,9 @@ def classify_roi_log_ratio_trajectories(
     pandas.DataFrame
         One row per ROI with the assigned ``trajectory_category`` plus summary
         metrics including peak positive and negative excursion, final delta, and
-        significant sign-change count.
+        significant sign-change count. Days with a missing delta are ignored, so
+        the final delta is the last observed one. ROIs with fewer than two
+        observed days are labeled ``insufficient_data``.
     """
 
     required_columns = {"roi_id", "day", delta_column}
@@ -1199,16 +1210,20 @@ def classify_roi_log_ratio_trajectories(
     for roi_id, roi_table in roi_metrics.groupby("roi_id", sort=True):
         roi_table = roi_table.sort_values("day").reset_index(drop=True)
         delta_values = roi_table[delta_column].astype(float).to_numpy()
-        max_abs_delta = float(np.max(np.abs(delta_values)))
-        min_delta = float(np.min(delta_values))
-        max_delta = float(np.max(delta_values))
-        final_delta = float(delta_values[-1])
+        delta_values = delta_values[np.isfinite(delta_values)]
+        has_observations = len(delta_values) > 0
+        max_abs_delta = float(np.max(np.abs(delta_values))) if has_observations else np.nan
+        min_delta = float(np.min(delta_values)) if has_observations else np.nan
+        max_delta = float(np.max(delta_values)) if has_observations else np.nan
+        final_delta = float(delta_values[-1]) if has_observations else np.nan
         sign_change_count = _count_thresholded_sign_changes(
             delta_values=delta_values,
             threshold=float(oscillation_abs_threshold),
         )
 
-        if max_abs_delta < stable_abs_threshold:
+        if len(delta_values) < 2:
+            category = "insufficient_data"
+        elif max_abs_delta < stable_abs_threshold:
             category = "stable"
         elif (
             min_delta <= -oscillation_abs_threshold

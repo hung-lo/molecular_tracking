@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 import csv
 import json
@@ -7,12 +8,14 @@ import shutil
 
 import numpy as np
 import pandas as pd
+import pytest
 import tifffile
 
 import run_daywise_graph_matching as graph_runner
 import run_daywise_roi_matching as affine_runner
 from run_daywise_graph_matching import (
     _affine_git_commit_from_log,
+    _attach_transform_provenance,
     _pair_table_groups,
     _restore_cycle_supported_graph_matches,
     parse_args,
@@ -292,3 +295,101 @@ def test_affine_provenance_helper_distinguishes_log_shapes() -> None:
     assert _affine_git_commit_from_log({"git_commit": "old_graph", "graph_runner_version": "v1"}) is None
     assert _affine_git_commit_from_log({"affine_matcher_git_commit": "modern_affine", "git_commit": "graph"}) == "modern_affine"
     assert _affine_git_commit_from_log({"graph_params": {}}) is None
+
+
+def test_graph_matching_completes_when_a_pair_has_no_balanced_matches(tmp_path: Path) -> None:
+    manifest_path = _build_dataset(tmp_path)
+    # One ROI filling almost the whole frame overlaps everything but resembles nothing.
+    mask = np.ones((2, 3, 3), dtype=np.uint16)
+    mask[1, 2, 2] = 0
+    tifffile.imwrite(tmp_path / "20260513_mask.tif", mask)
+
+    output_dir = run_daywise_graph_matching(
+        manifest_path, tmp_path / "out", registration_mode="legacy", skip_qc=True
+    )
+
+    summary = pd.read_csv(output_dir / "pairwise_summary.csv").set_index(["day_a", "day_b"])
+    assert summary["n_balanced"].tolist() == [2, 0, 0]
+    tracks = pd.read_csv(output_dir / "tracks_graph.csv")
+    assert tracks["n_days_present"].value_counts().to_dict() == {2: 2, 1: 1}
+
+
+def test_graph_tracks_keep_the_transform_fallback_flag(tmp_path: Path) -> None:
+    # Two ROIs are too few seeds to fit a transform, so every pair falls back.
+    output_dir = run_daywise_graph_matching(
+        _build_dataset(tmp_path), tmp_path / "out", registration_mode="legacy", skip_qc=True
+    )
+
+    transforms = pd.read_csv(output_dir / "pairwise_transforms.csv")
+    assert transforms["fallback_reason"].notna().all()
+    provenance = ["transform_method", "transform_fallback_reason"]
+    for policy in ("balanced", "graph"):
+        tracks = pd.read_csv(output_dir / f"tracks_{policy}.csv")
+        assert tracks["contains_transform_fallback_edge"].all(), policy
+        assert tracks["review_required"].all(), policy
+        for table in (f"pairwise_matches_{policy}.csv", f"track_edges_{policy}.csv"):
+            assert pd.read_csv(output_dir / table)[provenance].notna().all().all(), table
+
+
+def test_transform_provenance_leaves_successful_pairs_unflagged() -> None:
+    # A blank reason is read back from CSV as NaN and must not become the text "nan".
+    transform = pd.Series({
+        "method": "restricted_affine", "fallback_reason": float("nan"),
+        "residual_median_um": 1.0, "residual_p95_um": 2.0,
+    })
+    matches = _attach_transform_provenance(pd.DataFrame({"label_a": [1], "label_b": [2]}), transform)
+    assert matches.loc[0, "transform_method"] == "restricted_affine"
+    assert pd.isna(matches.loc[0, "transform_fallback_reason"])
+
+
+def test_overwrite_in_legacy_mode_ignores_earlier_image_registration(tmp_path: Path) -> None:
+    manifest_path = _build_dataset(tmp_path)
+    output_dir = tmp_path / "out"
+    transform_path = output_dir / "registration_transforms" / "pair_0000.npz"
+    transform_path.parent.mkdir(parents=True)
+    transform_path.write_bytes(b"earlier run")
+    pd.DataFrame([{
+        "day_a": "20260511", "day_b": "20260512",
+        "selected_registration_stage": "image_affine", "transform_path": str(transform_path),
+    }]).to_csv(output_dir / "pairwise_registration_qc.csv", index=False)
+    (output_dir / "pairwise_registration_identity_conflicts.csv").write_text("day_a\n", encoding="utf-8")
+    (output_dir / "notes.txt").write_text("mine", encoding="utf-8")
+
+    run_daywise_graph_matching(
+        manifest_path, output_dir, registration_mode="legacy", overwrite=True, skip_qc=True
+    )
+
+    assert not (output_dir / "pairwise_registration_qc.csv").exists()
+    assert not (output_dir / "pairwise_registration_identity_conflicts.csv").exists()
+    assert not transform_path.exists()
+    assert (output_dir / "notes.txt").read_text(encoding="utf-8") == "mine"
+
+
+def test_interrupted_overwrite_cannot_be_resumed_as_complete(tmp_path: Path, monkeypatch) -> None:
+    manifest_path = _build_dataset(tmp_path)
+    output_dir = tmp_path / "out"
+    settings = {"registration_mode": "legacy", "skip_qc": True}
+    run_daywise_graph_matching(manifest_path, output_dir, **settings)
+
+    def interrupted(*_args, **_kwargs):
+        raise RuntimeError("interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(affine_runner, "extract_roi_features", interrupted)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            run_daywise_graph_matching(manifest_path, output_dir, overwrite=True, **settings)
+
+    with pytest.raises(FileExistsError, match="resume fingerprint"):
+        run_daywise_graph_matching(manifest_path, output_dir, resume=True, **settings)
+
+
+def test_run_log_start_time_precedes_the_work(tmp_path: Path) -> None:
+    before = datetime.now(timezone.utc)
+    output_dir = run_daywise_graph_matching(
+        _build_dataset(tmp_path), tmp_path / "out", registration_mode="legacy", skip_qc=True
+    )
+    run_log = json.loads((output_dir / "run_log.json").read_text(encoding="utf-8"))
+    started = datetime.fromisoformat(run_log["run_started_utc"])
+    first_output = (output_dir / "session_manifest_resolved.csv").stat().st_mtime
+    assert before <= started
+    assert started.timestamp() <= first_output

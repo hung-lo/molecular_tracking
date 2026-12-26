@@ -28,7 +28,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 import hashlib
 import io
@@ -66,9 +66,10 @@ from run_daywise_matched_roi_pipeline import (
     DaywiseMatchedPipelineConfig,
     run_daywise_matched_roi_pipeline,
 )
+from run_daywise_roi_matching import validate_matching_settings
 from run_weekly_matched_output_quick_plots import build_quick_plots
 from run_ranked_roi_quick_views import build_ranked_roi_views
-from session_manifest import SessionRecord, load_session_manifest
+from session_manifest import SessionRecord, load_session_manifest, validate_manifest_for_intensity
 
 
 MASTER_RUNNER_VERSION = "daywise_master_graph_affine_consensus_v2"
@@ -353,6 +354,55 @@ def _default_run_name(
     )
 
 
+def _extraction_config(config: MasterPipelineConfig, dataset_dir: Path) -> DaywiseMatchedPipelineConfig:
+    """Translate master settings; run-specific paths are filled in by the caller."""
+
+    return DaywiseMatchedPipelineConfig(
+        dataset=str(dataset_dir),
+        manifest="",
+        match_dir="",
+        policies=("graph",),
+        green_dark=float(config.green_dark),
+        red_dark=float(config.red_dark),
+        epsilon=float(config.epsilon),
+        segmentation_qc_mode=str(config.segmentation_qc_mode),
+        min_segmentation_pass_fraction=float(config.min_segmentation_pass_fraction),
+        min_volume_um3=config.min_volume_um3,
+        max_volume_um3=config.max_volume_um3,
+        min_bbox_depth_planes=config.min_bbox_depth_planes,
+        max_bbox_depth_planes=config.max_bbox_depth_planes,
+        exclude_xy_edge=bool(config.exclude_xy_edge),
+        exclude_z_edge=bool(config.exclude_z_edge),
+        max_volume_ratio_from_track_median=config.max_volume_ratio_from_track_median,
+        trajectory_min_sessions=config.trajectory_min_sessions,
+        trajectory_min_session_fraction=config.trajectory_min_session_fraction,
+        trajectory_max_internal_missing_sessions=config.trajectory_max_internal_missing_sessions,
+        trajectory_require_first_session=config.trajectory_require_first_session,
+        trajectory_require_last_session=config.trajectory_require_last_session,
+    )
+
+
+def _validate_run_inputs(
+    config: MasterPipelineConfig,
+    extraction_config: DaywiseMatchedPipelineConfig,
+    selected_records: list[SessionRecord],
+) -> None:
+    """Fail on bad settings or missing files before any existing run is replaced."""
+
+    validate_matching_settings(
+        max_pair_gap=config.max_pair_gap,
+        pair_workers=config.pair_workers,
+        registration_mode=config.registration_mode,
+        registration_smoothing_um=config.registration_smoothing_um,
+    )
+    extraction_config.segmentation_qc()
+    extraction_config.trajectory_eligibility()
+    # Subsets are reindexed from zero when their effective manifest is written.
+    validate_manifest_for_intensity(
+        [replace(record, session_index=index) for index, record in enumerate(selected_records)]
+    )
+
+
 def _prepare_run_directory(
     config: MasterPipelineConfig,
     *,
@@ -550,6 +600,31 @@ def _verify_resume_session_selection(
             f"Cannot resume run {run_dir}: the effective manifest has changed. "
             "Choose a new --run-name or use --overwrite."
         )
+
+
+def _extraction_reuse_blockers(
+    extraction_dir: Path,
+    expected_config: DaywiseMatchedPipelineConfig,
+) -> list[str]:
+    """Name what differs between a saved extraction and the requested one."""
+
+    payload = json.loads((extraction_dir / "run_log.json").read_text(encoding="utf-8"))
+    saved = payload.get("config") or {}
+    # Compare as JSON so tuples and lists of the same values are equal.
+    expected = json.loads(json.dumps(asdict(expected_config)))
+    location_fields = {"dataset", "manifest", "match_dir", "output_root"}
+    blockers = [
+        name
+        for name, value in expected.items()
+        if name not in location_fields and (name not in saved or saved[name] != value)
+    ]
+    expected_tracks = {
+        policy: file_sha256(Path(expected_config.match_dir) / f"tracks_{policy}.csv")
+        for policy in expected_config.policies
+    }
+    if payload.get("match_tracks_sha256") != expected_tracks:
+        blockers.append("matched tracks")
+    return blockers
 
 
 def _node_to_track_lookup(tracks: pd.DataFrame) -> dict[tuple[str, int], tuple[str, int]]:
@@ -1168,6 +1243,7 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         setting_name = "render_z_radius" if int(config.render_z_radius) != 0 else "ranked_roi_z_radius"
         raise ValueError(f"{setting_name} must be at least 0")
     start_seconds = time.perf_counter()
+    run_started_local = datetime.now().astimezone().isoformat()
     stage_durations_seconds: dict[str, float] = {}
     source_manifest_path = Path(config.manifest).expanduser().resolve()
     dataset_dir = resolve_dataset_dir(config.dataset)
@@ -1177,6 +1253,9 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
     selected_records = _select_session_records(source_records, selection)
     _validate_selected_plan_ready(source_manifest_path, selected_records)
     selected_meta = _records_metadata(selected_records)
+    extraction_config = _extraction_config(config, dataset_dir)
+    if config.overwrite or not config.resume:
+        _validate_run_inputs(config, extraction_config, selected_records)
     run_dir, match_dir, extraction_dir, plots_dir = _prepare_run_directory(
         config, manifest_meta=selected_meta, selection=selection
     )
@@ -1380,40 +1459,27 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
     )
 
     extraction_stage_start = time.perf_counter()
-    if config.resume and _has_current_extraction(extraction_dir):
+    extraction_config = replace(
+        extraction_config,
+        manifest=str(effective_manifest_path),
+        match_dir=str(match_dir),
+        output_root=str(run_dir / "extraction_work"),
+    )
+    reuse_extraction = config.resume and _has_current_extraction(extraction_dir)
+    if reuse_extraction:
+        blockers = _extraction_reuse_blockers(extraction_dir, extraction_config)
+        if blockers:
+            reuse_extraction = False
+            _log(
+                start_seconds,
+                "Existing extraction does not match this run; extracting again. Changed: "
+                + ", ".join(blockers),
+            )
+    if reuse_extraction:
         _log(start_seconds, f"Reusing existing extraction output: {extraction_dir}")
     else:
         _log(start_seconds, "Extracting graph-policy matched ROI intensities")
-        temporary_extraction_dir = run_daywise_matched_roi_pipeline(
-            DaywiseMatchedPipelineConfig(
-                dataset=str(dataset_dir),
-                manifest=str(effective_manifest_path),
-                match_dir=str(match_dir),
-                output_root=str(run_dir / "extraction_work"),
-                policies=("graph",),
-                green_dark=float(config.green_dark),
-                red_dark=float(config.red_dark),
-                epsilon=float(config.epsilon),
-                segmentation_qc_mode=str(config.segmentation_qc_mode),
-                min_segmentation_pass_fraction=float(
-                    config.min_segmentation_pass_fraction
-                ),
-                min_volume_um3=config.min_volume_um3,
-                max_volume_um3=config.max_volume_um3,
-                min_bbox_depth_planes=config.min_bbox_depth_planes,
-                max_bbox_depth_planes=config.max_bbox_depth_planes,
-                exclude_xy_edge=bool(config.exclude_xy_edge),
-                exclude_z_edge=bool(config.exclude_z_edge),
-                max_volume_ratio_from_track_median=(
-                    config.max_volume_ratio_from_track_median
-                ),
-                trajectory_min_sessions=config.trajectory_min_sessions,
-                trajectory_min_session_fraction=config.trajectory_min_session_fraction,
-                trajectory_max_internal_missing_sessions=config.trajectory_max_internal_missing_sessions,
-                trajectory_require_first_session=config.trajectory_require_first_session,
-                trajectory_require_last_session=config.trajectory_require_last_session,
-            )
-        )
+        temporary_extraction_dir = run_daywise_matched_roi_pipeline(extraction_config)
         extraction_dir = _relocate_extraction_output(
             Path(temporary_extraction_dir), extraction_dir
         )
@@ -1551,7 +1617,7 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
         "mode": config.mode,
         "project": config.project_provenance,
         **(config.project_provenance or {}),
-        "run_started_local": datetime.now().astimezone().isoformat(),
+        "run_started_local": run_started_local,
         "run_finished_utc": finished_utc,
         "duration_seconds": float(total_seconds),
         "duration_hms": _format_duration(total_seconds),

@@ -14,8 +14,10 @@ from roi_log_ratio_analysis import (
 
 
 FIT_POPULATION_RULE = (
-    "signal-valid Green values with modified_z <= 10 and no conservative upper-tail "
-    "outlier above Q3 + 30*IQR; if MAD is zero use that IQR rule alone"
+    "signal-valid Green values, excluding only those with both modified_z > 10 and "
+    "value > Q3 + 30*IQR; if MAD is zero the upper limit is used alone; if IQR is zero "
+    "the upper limit is the median; sessions with fewer than 3 signal-valid ROIs are "
+    "not filtered"
 )
 
 

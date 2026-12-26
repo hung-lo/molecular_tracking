@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import csv
-from datetime import date, timedelta
+from dataclasses import replace
+from datetime import date, datetime, timedelta
 import json
 import numpy as np
 import pandas as pd
 from pathlib import Path
 
 import pytest
+import tifffile
 
 import run_daywise_master_pipeline as master
 from run_daywise_master_pipeline import (
@@ -582,3 +584,155 @@ def test_wrapped_plot_skips_empty_confidence_interval(tmp_path: Path) -> None:
 
     assert output_path.is_file()
     assert output_path.stat().st_size > 0
+
+
+def _synthetic_master_config(tmp_path: Path, **overrides: object) -> MasterPipelineConfig:
+    """Three sessions of 25 well-separated ROIs, configured to skip all plots."""
+
+    lines = ["session_index,session_id,acquisition_date,mask_path,red_image_path,green_image_path,required"]
+    for index in range(3):
+        rng = np.random.default_rng(index)
+        mask = np.zeros((8, 64, 64), dtype=np.uint16)
+        red = rng.integers(600, 640, mask.shape).astype(np.uint16)
+        green = rng.integers(400, 430, mask.shape).astype(np.uint16)
+        for label in range(1, 26):
+            y, x = 8 + 11 * ((label - 1) // 5), 8 + 11 * ((label - 1) % 5)
+            roi = np.s_[2:5, y - 3:y + 3, x - 3:x + 3]
+            mask[roi] = label
+            red[roi] = 900 + 40 * label
+            green[roi] = 600 + 20 * label + index
+        paths = {}
+        for name, stack in (("mask", mask), ("red", red), ("green", green)):
+            paths[name] = tmp_path / f"s{index}_{name}.tif"
+            tifffile.imwrite(paths[name], stack)
+        lines.append(
+            f"{index},s{index},2026-01-0{index + 1},{paths['mask']},{paths['red']},{paths['green']},true"
+        )
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return MasterPipelineConfig(**{
+        "dataset": str(tmp_path), "manifest": str(manifest), "output_root": str(tmp_path / "runs"),
+        "run_name": "run", "registration_mode": "legacy", "skip_matching_qc": True,
+        "skip_quick_plots": True, "skip_ranked_roi_views": True, **overrides,
+    })
+
+
+def test_resume_reuses_extraction_only_for_the_same_settings_and_tracks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _synthetic_master_config(tmp_path)
+    run_dir = master.run_master_pipeline(config)
+    metrics_path = run_dir / "extraction" / "matched_session_population_roi_metrics.csv"
+    first_green = pd.read_csv(metrics_path)["green"].mean()
+
+    capsys.readouterr()
+    master.run_master_pipeline(replace(config, resume=True))
+    assert "Reusing existing extraction output" in capsys.readouterr().out
+
+    master.run_master_pipeline(replace(config, resume=True, green_dark=100.0))
+    assert "Changed: green_dark" in capsys.readouterr().out
+    assert pd.read_csv(metrics_path)["green"].mean() == pytest.approx(first_green + 319.0 - 100.0)
+
+    annotate = master.annotate_graph_affine_agreement
+
+    def annotate_then_flag(match_dir: Path) -> dict[str, object]:
+        summary = annotate(match_dir)
+        tracks = pd.read_csv(match_dir / "tracks_graph.csv")
+        tracks["review_required"] = ~tracks["review_required"]
+        tracks.to_csv(match_dir / "tracks_graph.csv", index=False)
+        return summary
+
+    monkeypatch.setattr(master, "annotate_graph_affine_agreement", annotate_then_flag)
+    master.run_master_pipeline(replace(config, resume=True, green_dark=100.0))
+    assert "Changed: matched tracks" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("overrides", "missing", "error"),
+    [
+        ({}, "s1_red.tif", FileNotFoundError),
+        ({}, "s2_mask.tif", FileNotFoundError),
+        ({"sessions": "last:2"}, "s1_green.tif", FileNotFoundError),
+        ({"max_pair_gap": 3}, None, ValueError),
+        ({"trajectory_min_sessions": 0}, None, ValueError),
+        ({"min_segmentation_pass_fraction": 0.0}, None, ValueError),
+    ],
+)
+def test_overwrite_keeps_the_previous_run_when_inputs_are_invalid(
+    tmp_path: Path, overrides: dict[str, object], missing: str | None, error: type[Exception]
+) -> None:
+    config = _synthetic_master_config(tmp_path, overwrite=True, **overrides)
+    previous = tmp_path / "runs" / "run" / "extraction" / "primary_final_tracks.csv"
+    previous.parent.mkdir(parents=True)
+    previous.write_text("earlier results", encoding="utf-8")
+    if missing is not None:
+        (tmp_path / missing).unlink()
+
+    with pytest.raises(error):
+        master.run_master_pipeline(config)
+
+    assert previous.read_text(encoding="utf-8") == "earlier results"
+
+
+def test_overwrite_replaces_the_previous_run_when_inputs_are_valid(tmp_path: Path) -> None:
+    config = _synthetic_master_config(tmp_path, overwrite=True, sessions="last:2")
+    previous = tmp_path / "runs" / "run" / "old.csv"
+    previous.parent.mkdir(parents=True)
+    previous.write_text("earlier results", encoding="utf-8")
+
+    run_dir = master.run_master_pipeline(config)
+
+    assert not previous.exists()
+    assert (run_dir / "extraction" / "primary_final_tracks.csv").is_file()
+
+
+def test_run_manifest_start_time_precedes_the_work(tmp_path: Path) -> None:
+    run_dir = master.run_master_pipeline(_synthetic_master_config(tmp_path))
+    run_manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    started = datetime.fromisoformat(run_manifest["run_started_local"])
+    first_output = (run_dir / "matching" / "session_manifest_resolved.csv").stat().st_mtime
+    assert started.timestamp() <= first_output
+
+
+def test_empty_extraction_tables_keep_the_agreement_columns(tmp_path: Path) -> None:
+    tracks = pd.DataFrame({
+        "track_uid": ["s0:1"], "cluster_id": [1], "track_match_source": ["consensus"],
+        "n_accepted_graph_edges": [2], "n_consensus_edges": [2], "n_graph_only_edges": [0],
+        "consensus_edge_fraction": [1.0], "has_graph_only_edge": [False],
+    })
+    tracks_path = tmp_path / "tracks_graph.csv"
+    tracks.to_csv(tracks_path, index=False)
+    extraction = tmp_path / "extraction"
+    extraction.mkdir()
+    for key, value in (("track_uid", "s0:1"), ("cluster_id", 1), ("roi_id", 1)):
+        table = pd.DataFrame({key: [value], "green": [5.0]})
+        table.to_csv(extraction / f"{key}_filled.csv", index=False)
+        table.head(0).to_csv(extraction / f"{key}_empty.csv", index=False)
+    (extraction / "unkeyed_empty.csv").write_text("session_id,green\n", encoding="utf-8")
+    (extraction / "headerless.csv").write_text("\n", encoding="utf-8")
+
+    master.annotate_extraction_outputs(extraction, tracks_path)
+
+    for key in ("track_uid", "cluster_id", "roi_id"):
+        filled = pd.read_csv(extraction / f"{key}_filled.csv")
+        empty = pd.read_csv(extraction / f"{key}_empty.csv")
+        assert filled["track_match_source"].tolist() == ["consensus"]
+        assert empty.empty
+        assert empty.columns.tolist() == filled.columns.tolist() == [key, "green", *master.AGREEMENT_COLUMNS]
+    assert (extraction / "unkeyed_empty.csv").read_text(encoding="utf-8") == "session_id,green\n"
+    assert (extraction / "headerless.csv").read_text(encoding="utf-8") == "\n"
+
+
+def test_empty_strict_cohort_is_reported_with_full_table_headers(tmp_path: Path) -> None:
+    # 25 ROIs are too few seeds for an affine fit, so every track needs review.
+    run_dir = master.run_master_pipeline(_synthetic_master_config(tmp_path))
+    extraction = run_dir / "extraction"
+
+    assert len(pd.read_csv(extraction / "primary_final_tracks.csv")) == 25
+    assert pd.read_csv(extraction / "primary_final_strict_tracks.csv").empty
+    metrics = pd.read_csv(extraction / "matched_roi_metrics_primary_final.csv")
+    strict_metrics = pd.read_csv(extraction / "matched_roi_metrics_primary_final_strict.csv")
+    assert strict_metrics.empty
+    assert strict_metrics.columns.tolist() == metrics.columns.tolist()
+    summary = next(extraction.glob("SUMMARY*.md")).read_text(encoding="utf-8")
+    assert "primary_final_strict (not review_required): `0`" in summary

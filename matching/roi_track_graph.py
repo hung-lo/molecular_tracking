@@ -10,6 +10,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+# Used by the affine matcher only when it cannot fit an affine transform.
+WEAK_TRANSFORM_METHOD = "translation_only"
+
 TRACK_LENGTH_SUMMARY_COLUMNS = ["match_policy", "n_days_present", "missing_internal_days", "n_tracks"]
 TRACK_CYCLE_SUMMARY_COLUMNS = [
     "match_policy",
@@ -139,8 +142,10 @@ def _summarize_track(track: dict[str, object], day_names: list[str]) -> None:
     track["contains_balanced_only_edge"] = bool(
         any((not bool(row.get("high_rule", False))) and bool(row.get("balanced_rule", False)) for row in edge_rows)
     )
+    # Judge the transform that was used. A fallback reason alone only says that a more
+    # refined registration stage was rejected in favor of one that passed.
     track["contains_transform_fallback_edge"] = bool(
-        any(pd.notna(row.get("transform_fallback_reason", pd.NA)) and str(row.get("transform_fallback_reason")).strip() != "" for row in edge_rows)
+        any(row.get("transform_method") == WEAK_TRANSFORM_METHOD for row in edge_rows)
     )
     track["review_required"] = bool(
         track["used_gap_bridge"] or track["contains_transform_fallback_edge"]

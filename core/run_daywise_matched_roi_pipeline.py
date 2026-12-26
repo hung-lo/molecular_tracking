@@ -105,6 +105,28 @@ class DaywiseMatchedPipelineConfig:
     trajectory_require_first_session: bool = False
     trajectory_require_last_session: bool = False
 
+    def segmentation_qc(self) -> SegmentationQCConfig:
+        return SegmentationQCConfig(
+            mode=self.segmentation_qc_mode,
+            min_volume_um3=self.min_volume_um3,
+            max_volume_um3=self.max_volume_um3,
+            min_bbox_depth_planes=self.min_bbox_depth_planes,
+            max_bbox_depth_planes=self.max_bbox_depth_planes,
+            exclude_xy_edge=self.exclude_xy_edge,
+            exclude_z_edge=self.exclude_z_edge,
+            max_volume_ratio_from_track_median=self.max_volume_ratio_from_track_median,
+            min_segmentation_pass_fraction=self.min_segmentation_pass_fraction,
+        )
+
+    def trajectory_eligibility(self) -> TrajectoryEligibilityConfig:
+        return TrajectoryEligibilityConfig(
+            min_sessions=self.trajectory_min_sessions,
+            min_session_fraction=self.trajectory_min_session_fraction,
+            max_internal_missing_sessions=self.trajectory_max_internal_missing_sessions,
+            require_first_session=self.trajectory_require_first_session,
+            require_last_session=self.trajectory_require_last_session,
+        )
+
 
 def format_duration_seconds(duration_seconds: float) -> str:
     total_seconds = max(0, int(duration_seconds))
@@ -1040,24 +1062,8 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig) -> Pa
             raise FileNotFoundError(f"Requested policy {policy!r} is not available in {match_dir}.")
         policy_inputs[policy] = pd.read_csv(tracks_path)
 
-    qc_config = SegmentationQCConfig(
-        mode=config.segmentation_qc_mode,
-        min_volume_um3=config.min_volume_um3,
-        max_volume_um3=config.max_volume_um3,
-        min_bbox_depth_planes=config.min_bbox_depth_planes,
-        max_bbox_depth_planes=config.max_bbox_depth_planes,
-        exclude_xy_edge=config.exclude_xy_edge,
-        exclude_z_edge=config.exclude_z_edge,
-        max_volume_ratio_from_track_median=config.max_volume_ratio_from_track_median,
-        min_segmentation_pass_fraction=config.min_segmentation_pass_fraction,
-    )
-    trajectory_config = TrajectoryEligibilityConfig(
-        min_sessions=config.trajectory_min_sessions,
-        min_session_fraction=config.trajectory_min_session_fraction,
-        max_internal_missing_sessions=config.trajectory_max_internal_missing_sessions,
-        require_first_session=config.trajectory_require_first_session,
-        require_last_session=config.trajectory_require_last_session,
-    )
+    qc_config = config.segmentation_qc()
+    trajectory_config = config.trajectory_eligibility()
 
     session_population = extract_session_population(
         required_manifest_records,
@@ -1511,6 +1517,9 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig) -> Pa
         "match_dir": str(match_dir),
         "manifest_sha256": _sha256_file(Path(config.manifest).resolve()),
         "match_run_log_sha256": _sha256_file(match_paths["run_log"]),
+        "match_tracks_sha256": {
+            policy: _sha256_file(match_paths[f"tracks_{policy}"]) for policy in requested_policies
+        },
         "package_versions": _package_versions(),
         "python_version": sys.version,
         "platform": platform.platform(),

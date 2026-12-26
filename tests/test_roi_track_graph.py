@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pandas as pd
+import pytest
 
 from roi_track_graph import build_cycle_consistency_tables, build_tracks_from_pair_tables, summarize_track_cycle_metadata
 
@@ -51,6 +52,34 @@ def test_build_tracks_preserves_singletons_and_deterministic_ids() -> None:
     assert int((tracks["n_days_present"] == 1).sum()) == 3
     assert tracks["d0_roi"].dtype.name == "Int64"
     assert set(edges["accepted_for_track"].tolist()) == {True}
+
+
+@pytest.mark.parametrize(
+    ("method", "reason", "flagged"),
+    [
+        ("restricted_affine", None, False),
+        ("image_affine_local", None, False),
+        # A rejected registration step says nothing against the transform used instead.
+        ("image_affine", "local_field_has_no_meaningful_image_gain", False),
+        ("image_affine", "cycle_contradicts_changed_identity", False),
+        ("restricted_affine", "local_unavailable_affine_qc_failed;match_count_decreased", False),
+        ("translation_only", "insufficient_seeds", True),
+        ("translation_only", "affine_registration_error", True),
+    ],
+)
+def test_only_weak_transforms_require_review(method: str, reason: str | None, flagged: bool) -> None:
+    pair_table = _edge_table(1, 11).assign(transform_method=method, transform_fallback_reason=reason)
+
+    tracks, edges = build_tracks_from_pair_tables(
+        ["d0", "d1"], {"d0": _features([1]), "d1": _features([11])}, {("d0", "d1"): pair_table}, match_policy="graph"
+    )
+
+    track = tracks.iloc[0]
+    assert bool(track["contains_transform_fallback_edge"]) is flagged
+    assert bool(track["review_required"]) is flagged
+    assert track["review_reasons"] == ("transform_fallback" if flagged else "")
+    assert edges["transform_method"].tolist() == [method]
+    assert edges["transform_fallback_reason"].tolist() == [reason]
 
 
 def test_cycle_consistency_metadata_flags_conflict() -> None:

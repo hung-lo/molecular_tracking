@@ -84,7 +84,8 @@ def _manual_manifest(proposals: pd.DataFrame, previous: pd.DataFrame) -> pd.Data
     for column in ("manual_class", "manual_confidence", "reviewer_notes"):
         selected[column] = ""
     output = selected.reindex(columns=columns)
-    output["review_sample_reason"] = output["review_sample_reason"].fillna("")
+    # Object dtype first: an all-missing column is float and cannot hold "".
+    output["review_sample_reason"] = output["review_sample_reason"].astype(object).fillna("")
     output["manual_label_transfer_warning"] = ""
     identity_columns = ["source_track_uid", "source_session_index", "source_label", "target_track_uid", "target_session_index", "target_label"]
     if not previous.empty and "stitch_edge_id" in previous:

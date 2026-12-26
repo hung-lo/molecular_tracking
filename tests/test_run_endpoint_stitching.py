@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 import pandas as pd
+import pytest
 
 from endpoint_evaluator import detect_endpoint_events, search_endpoint_candidates, classify_endpoint_events
 from run_endpoint_stitching import _manual_manifest, _prepare_output, run_endpoint_stitching
@@ -96,6 +97,7 @@ def test_manual_label_restore_requires_composite_identity(tmp_path) -> None:
     assert restored.loc[0, "manual_label_transfer_warning"] == "identity_mismatch_not_restored"
 
 
+@pytest.mark.filterwarnings("error")
 def test_manual_manifest_is_full_and_independent_of_panel_cap() -> None:
     assignments = pd.DataFrame([
         {

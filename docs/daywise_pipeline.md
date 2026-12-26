@@ -22,7 +22,7 @@ The pipeline separates missing segmentation from failed intensity extraction.
 
 ## Normalization and trajectories
 
-Session normalization uses signal-valid native ROIs after a conservative, session-local Green artifact rule (modified z-score plus an upper-tail IQR check). Raw measurements remain unchanged; the OLS-with-intercept fit is saved once per session and applied unchanged to complete and partial track observations. Fit inclusion/exclusion counts and the rule are stored in the fit summary.
+Session normalization uses signal-valid native ROIs after a conservative, session-local Green artifact rule (a value is excluded only when its modified z-score is above 10 and it is above Q3 + 30×IQR). Raw measurements remain unchanged; the OLS-with-intercept fit is saved once per session and applied unchanged to complete and partial track observations. Fit inclusion/exclusion counts and the rule are stored in the fit summary.
 
 Canonical biological outputs use the post-cycle-QC `primary_final_tracks.csv` population. `primary_final_strict_tracks.csv` is the review-free subset; broader complete-track tables remain sensitivity/QC outputs. `policy_status.csv` distinguishes policies that were not requested from policies evaluated with zero tracks.
 
@@ -32,4 +32,4 @@ Standard PCA complete-case matrices are centered across the actual PCA cell popu
 
 Cross-laser 920/1050 correspondence is a validation layer and is not required for inclusion in the primary 1050 longitudinal trajectory analysis.
 
-Project-mode master runs also write `acquisition_settings_by_session.csv` and `acquisition_settings_qc.json` for the selected sessions. Changes warn by default; `--require-acquisition-settings-consistent` stops before matching when a required numeric setting changes. Resume reuses extraction only when its `run_log.json` proves v0.3.1 normalization provenance and all required v0.3.1 outputs exist.
+Project-mode master runs also write `acquisition_settings_by_session.csv` and `acquisition_settings_qc.json` for the selected sessions. Changes warn by default; `--require-acquisition-settings-consistent` stops before matching when a required numeric setting changes. Resume reuses extraction only when all required outputs exist and its `run_log.json` shows current normalization provenance, the same extraction settings, and the same matched tracks; otherwise it extracts again and logs what changed. `--overwrite` checks the settings and every selected mask and image path before it deletes the existing run.

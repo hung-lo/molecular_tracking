@@ -16,7 +16,6 @@ import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from functools import lru_cache
 import gc
 import hashlib
 import json
@@ -40,6 +39,7 @@ from segmentation.mask_comparison import compare_label_masks
 OUTPUTS = ROOT / "outputs"
 DEFAULT_NAME = "cellpose_models"
 PLAN_FILE = "comparison.json"
+DO_NOT_MIX = "Their times and masks should not be mixed; use --name for a new comparison."
 
 # Download sizes in GB, from the server that Cellpose 4.2.1.1 uses.
 MODEL_SIZES_GB = {"cpsam_v2": 1.23, "cpdino": 1.21, "cpdino-vitb": 0.34, "cpsam": 1.23}
@@ -100,13 +100,7 @@ REFERENCE_VARIANT = Variant(REFERENCE, 256)
 
 
 def _sha256(path: Path) -> str:
-    """Hash the file's contents. A file is read again only if it changed since the last call."""
-    stat = path.stat()
-    return _read_sha256(path, stat.st_size, stat.st_mtime_ns)
-
-
-@lru_cache(maxsize=None)
-def _read_sha256(path: Path, _size: int, _modified_ns: int) -> str:
+    """Hash the file's contents, every time: size and modification time can survive an edit on Windows."""
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while block := handle.read(1 << 22):
@@ -176,6 +170,10 @@ class Comparison:
         mask = self.mask_path(variant, session)
         return result if result and mask.is_file() and _sha256(mask) == result["mask_sha256"] else None
 
+    def finished(self) -> dict[tuple[Variant, int], dict]:
+        runs = ((variant, session) for variant in self.variants for session in self.sessions)
+        return {run: result for run in runs if (result := self.result(*run))}
+
     def lost_its_mask(self, variant: Variant, session: int) -> bool:
         """Whether a run was finished, but its mask has since been changed or removed."""
         return ((self.run_folder(variant, session) / "result.json").is_file()
@@ -223,9 +221,9 @@ def open_comparison(folder: Path, stacks: list[Path], variants: list[Variant], m
         folder.mkdir(parents=True)
     _write_json(folder / PLAN_FILE, plan | {"variants": [asdict(variant) for variant in variants]})
     comparison = Comparison(folder)
-    for session, source in enumerate(stacks, start=1):
+    for session, (source, planned) in enumerate(zip(stacks, plan["sessions"]), start=1):
         target = comparison.red_path(session)
-        if target.is_file() and _sha256(target) == _sha256(source):
+        if target.is_file() and _sha256(target) == planned["red_sha256"]:
             continue
         target.parent.mkdir(exist_ok=True)
         temporary = target.with_name("red.tif.tmp")
@@ -259,29 +257,42 @@ def _environment() -> dict[str, str]:
             "cellpose": cellpose_version, "torch": torch.__version__}
 
 
-def _weights_sha256(model: str) -> str | None:
+def _check_weights(model: str, finished: dict[tuple[Variant, int], dict], name: str) -> str | None:
+    """Return the hash of the model file, or None if it is not here yet.
+
+    Raises ValueError if finished runs used another file.
+    """
     from cellpose import models
 
     path = Path(models.MODEL_DIR) / model
-    return _sha256(path) if path.is_file() else None
+    if not path.is_file():
+        return None
+    weights = _sha256(path)
+    known = {result.get("weights_sha256") for (variant, _), result in finished.items() if variant.model == model}
+    if known - {None, weights}:
+        raise ValueError(f"{name} has finished runs made with another {model} model file. {DO_NOT_MIX}")
+    return weights
 
 
 def _refuse_mixed_runs(finished: dict[tuple[Variant, int], dict], name: str) -> None:
     """Stop if new runs would be compared with runs of another environment or model file."""
     if not finished:
         return
-    advice = "Their times and masks should not be mixed; use --name for a new comparison."
     now = _environment()
     for key, label in (("cellpose", "Cellpose"), ("torch", "PyTorch"), ("gpu", "GPU")):
         others = sorted({result[key] for result in finished.values()} - {now[key]})
         if others:
             raise SystemExit(f"{name} has finished runs made with {label} {', '.join(others)}, "
-                             f"but this environment has {now[key]}. {advice}")
+                             f"but this environment has {now[key]}. {DO_NOT_MIX}")
     for model in dict.fromkeys(variant.model for variant, _ in finished):
-        known = {result.get("weights_sha256") for (variant, _), result in finished.items() if variant.model == model}
-        weights = _weights_sha256(model)
-        if weights and known - {None, weights}:
-            raise SystemExit(f"{name} has finished runs made with another {model} model file. {advice}")
+        try:
+            _check_weights(model, finished, name)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+    unknown = dict.fromkeys(variant.model for (variant, _), result in finished.items() if not result.get("weights_sha256"))
+    if unknown:
+        print(f"Some finished runs do not say which model file they used ({', '.join(unknown)}), so it cannot be "
+              "checked. If that matters, use --name for a new comparison.")
 
 
 def _load_model(name: str) -> Any:
@@ -484,7 +495,8 @@ def render_segment_report(comparison: Comparison) -> str:
         "Cells matched one-to-one with cpsam_v2 on the same stack, as a share of the cells of each side.", ""]
     rows = []
     for variant, session, result in finished:
-        if "agreement" not in result:
+        # Without the reference mask it was made from, a saved comparison is out of date.
+        if session not in reference or result.get("reference_sha256") != reference[session]["mask_sha256"]:
             continue
         for match in result["agreement"]["thresholds"]:
             rows.append([
@@ -493,6 +505,9 @@ def render_segment_report(comparison: Comparison) -> str:
                 match["unmatched_reference"], match["unmatched_candidate"]])
     lines += _table(["Variant", "Session", "IoU at least", "Matched", "Share of cpsam_v2 cells", "Share of variant cells",
                      "Unmatched cpsam_v2", "Unmatched variant"], rows)
+    missing = [str(session) for session in comparison.sessions if session not in reference]
+    if missing:
+        lines += ["", f"Session {', '.join(missing)}: no finished cpsam_v2 run to compare with."]
     failures = [(variant, session, message) for variant, session, result in runs
                 if not result and (message := comparison.failure(variant, session))]
     if failures:
@@ -523,15 +538,16 @@ def _run_pending(comparison: Comparison, batch_at_256: int) -> None:
     from cellpose import core
     from cellpose.io import imread_3D
 
+    finished = comparison.finished()
     pending = [(variant, session) for variant in comparison.variants for session in comparison.sessions
-               if comparison.result(variant, session) is None]
+               if (variant, session) not in finished]
     setup = _environment() | {"code_version": _code_version()}
     number = 0
     for name in dict.fromkeys(variant.model for variant, _ in pending):
         model, load_error, warm_tile, weights = None, None, None, None
         try:
             model = _load_model(name)
-            weights = _weights_sha256(name)
+            weights = _check_weights(name, finished, comparison.folder.name)  # it may just have been downloaded
         except Exception as error:
             load_error = error
         for variant, session in [item for item in pending if item[0].model == name]:
@@ -574,7 +590,7 @@ def run_segment(args: argparse.Namespace) -> int:
     variants = list(dict.fromkeys([*(existing.variants if existing else []), REFERENCE_VARIANT, *args.variants]))
     sessions = range(1, len(args.red_tifs) + 1)
     runs = [(variant, session) for variant in variants for session in sessions]
-    finished = {run: result for run in runs if existing and (result := existing.result(*run))}
+    finished = existing.finished() if existing else {}
     pending = [run for run in runs if run not in finished]
     _refuse_mixed_runs(finished, folder.name)
 

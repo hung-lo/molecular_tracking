@@ -37,14 +37,18 @@ def label_stack(session: int, radius: float) -> np.ndarray:
 
 
 def empty_labels(path) -> None:
-    """Set every pixel to zero without changing the file's size."""
+    """Set every pixel to zero, keeping the file's size and time as such an edit can on Windows."""
+    import os
     import tifffile
 
-    size = path.stat().st_size
+    before = path.stat()
     pixels = tifffile.memmap(path, mode="r+")
     pixels[:] = 0
     pixels.flush()
-    assert path.stat().st_size == size
+    del pixels  # Windows can set the time again when the file is closed
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
 
 
 class FakeNet:

@@ -210,6 +210,67 @@ def test_changed_mask_is_segmented_again(stacks, fake_cellpose, tmp_path, capsys
     assert report.read_text().split("## Cells")[1] == before.split("## Cells")[1]
 
 
+def test_agreement_is_left_out_while_the_reference_is_missing(stacks, fake_cellpose, tmp_path, monkeypatch) -> None:
+    variants = ["--variants", "cpdino-vitb:256"]
+    folder = tmp_path / "outputs" / tool.DEFAULT_NAME
+
+    def agreement() -> str:
+        return (folder / "segment_report.md").read_text().split("## Agreement")[1].split("## ")[0]
+
+    assert _segment(stacks, *variants) == 0
+    complete = agreement()
+    assert complete.count("| cpdino-vitb, 256 px | 1 |") == 3 and "no finished cpsam_v2 run" not in complete
+
+    empty_labels(folder / "session_1" / "cpsam_v2" / "mask.tif")
+    good_load = tool._load_model
+
+    def broken_load(name):
+        raise OSError("broken")
+
+    monkeypatch.setattr(tool, "_load_model", broken_load)
+    assert _segment(stacks, *variants) == 1
+    assert "| cpdino-vitb, 256 px | 1 |" not in agreement() and agreement().count("| cpdino-vitb, 256 px | 2 |") == 3
+    assert "Session 1: no finished cpsam_v2 run to compare with." in agreement()
+
+    monkeypatch.setattr(tool, "_load_model", good_load)
+    assert _segment(stacks, *variants) == 0
+    assert agreement() == complete
+
+
+def test_model_file_is_checked_after_a_download(stacks, fake_cellpose, tmp_path, monkeypatch, capsys) -> None:
+    weights, good_load = tmp_path / "models" / "cpsam_v2", tool._load_model
+    weights.parent.mkdir()
+
+    def download(content):
+        def load(name):
+            (weights.parent / name).write_bytes(content)
+            return good_load(name)
+        return load
+
+    monkeypatch.setattr(tool, "_load_model", download(b"first"))
+    assert _segment(stacks, "--variants", "cpsam_v2") == 0
+    folder = tmp_path / "outputs" / tool.DEFAULT_NAME
+    (folder / "session_2" / "cpsam_v2" / "mask.tif").unlink()
+    weights.unlink()
+    monkeypatch.setattr(tool, "_load_model", download(b"other"))
+    capsys.readouterr()
+    assert _segment(stacks, "--variants", "cpsam_v2") == 1
+    assert "cpsam_v2, session 2: ValueError: cellpose_models has finished runs made with another cpsam_v2 model file" in (
+        folder / "segment_report.md").read_text()
+    assert "do not say which model file" not in capsys.readouterr().out
+
+    weights.unlink()
+    monkeypatch.setattr(tool, "_load_model", download(b"first"))
+    assert _segment(stacks, "--variants", "cpsam_v2") == 0
+
+
+def test_runs_without_a_recorded_model_file_are_named(stacks, fake_cellpose, capsys) -> None:
+    assert _segment(stacks[:1], "--variants", "cpsam_v2") == 0  # the fake models have no file
+    assert "do not say which model file" not in capsys.readouterr().out
+    assert _segment(stacks[:1], "--variants", "cpsam_v2", "--plan-only") == 0
+    assert "do not say which model file they used (cpsam_v2)" in capsys.readouterr().out
+
+
 def test_finished_runs_with_another_batch_size_are_named(stacks, fake_cellpose, capsys) -> None:
     assert _segment(stacks[:1], "--variants", "cpsam_v2") == 0
     assert "are kept" not in capsys.readouterr().out

@@ -56,7 +56,7 @@ from spatial_graph_matcher import (
     compare_balanced_and_graph_matches,
     refine_pair_with_spatial_graph,
 )
-from parallel_tasks import run_tasks
+from parallel_tasks import draw_off_screen, run_tasks
 from session_manifest import load_session_manifest
 
 GRAPH_PAIRWISE_SUMMARY_COLUMNS = PAIRWISE_SUMMARY_COLUMNS + [
@@ -716,6 +716,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> Path:
     args = parse_args(argv)
+    draw_off_screen()
     spacing = VoxelSpacing(z_um=args.z_um_per_plane, y_um=args.xy_um_per_px, x_um=args.xy_um_per_px)
     output_dir = run_daywise_graph_matching(
         manifest_path=args.manifest,

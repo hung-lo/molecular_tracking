@@ -64,7 +64,7 @@ from acquisition_settings_qc import acquisition_settings_qc, acquisition_setting
 from project_cli import catalog_path, catalog_spacing, file_sha256, manifest_plan_path, ready_manifest_path, resolve_selection, selected_catalog_rows, selected_mouse_metadata
 from image_registration import DEFAULT_LOCAL_SMOOTHING_UM, DEFAULT_REGISTRATION_MODE, REGISTRATION_MODES
 from daywise_roi_matcher_qc_plots import DaywiseQCPlotConfig, load_matching_qc_inputs
-from parallel_tasks import BackgroundTask, run_tasks
+from parallel_tasks import BackgroundTask, draw_off_screen, run_tasks
 from run_daywise_graph_matching import record_matching_qc, run_daywise_graph_matching, run_matching_qc
 from run_daywise_matched_roi_pipeline import (
     DaywiseMatchedPipelineConfig,
@@ -1865,6 +1865,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> Path:
     args = parse_args(argv)
+    draw_off_screen()
     context = resolve_selection(dataset=args.dataset, project_config=args.project_config, mouse_id=args.mouse_id, laser_nm=args.laser_nm, output_root=args.output_root)
     requested_manifest=args.manifest
     requested_xy=args.xy_um_per_px

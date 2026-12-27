@@ -1,7 +1,8 @@
 # Daywise ROI Matching Algorithm
 
 This repository's baseline daywise matcher uses an affine-overlap pipeline.
-It estimates a coarse shift from binary occupancy, fits a restricted B-to-A transform,
+It estimates a coarse shift from binary occupancy (XY from the projection, depth from the
+3D layout with at least half of the planes overlapping), fits a restricted B-to-A transform,
 constructs a shared candidate table, and then solves independent `high` and `balanced`
 one-to-one assignments.
 

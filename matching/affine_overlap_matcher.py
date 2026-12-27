@@ -12,13 +12,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy import ndimage
-from scipy.signal import fftconvolve
 from scipy.spatial import cKDTree
 from skimage.measure import regionprops_table
 from skimage.registration import phase_cross_correlation
 
 
-MATCHER_ALGORITHM_VERSION = "affine_overlap_v1"
+MATCHER_ALGORITHM_VERSION = "affine_overlap_v2"
+# About one ROI radius at 0.7 um pixels.
+COARSE_Z_BIN_PIXELS = 8
 
 
 def _as_float(value: Any) -> float:
@@ -280,10 +281,44 @@ def _binary_occupancy_projection(mask: np.ndarray, sigma_xy: float) -> np.ndarra
     return ndimage.gaussian_filter(projection, sigma=float(sigma_xy))
 
 
-def _z_occupancy_profile(mask: np.ndarray) -> np.ndarray:
-    """Return a centered occupancy profile across z planes."""
+def _binned_occupancy(mask: np.ndarray) -> np.ndarray:
+    """Count occupied voxels in small XY bins of every z plane."""
 
-    return (mask > 0).sum(axis=(1, 2)).astype(np.float64)
+    counts = mask > 0
+    for axis in (2, 1):
+        edges = np.arange(0, counts.shape[axis], COARSE_Z_BIN_PIXELS)
+        counts = np.add.reduceat(counts, edges, axis=axis, dtype=np.float32)
+    return counts
+
+
+def _estimate_z_shift(mask_a: np.ndarray, mask_b: np.ndarray, shift_yx: np.ndarray) -> float | None:
+    """Return the shift in z planes where the 3D ROI layouts agree best.
+
+    The number of ROIs per plane is not enough: an evenly filled stack has a flat
+    profile that fits almost any shift. At least half of the planes must overlap,
+    because a few planes can agree by chance.
+    """
+
+    slices_a, slices_b = _coarse_shift_slices(mask_a.shape, np.array([0.0, *shift_yx]))
+    if slices_a is None or slices_b is None:
+        return None
+    layout_a = _binned_occupancy(mask_a[slices_a])
+    layout_b = _binned_occupancy(mask_b[slices_b])
+    n_planes = len(layout_a)
+    best_shift, best_score = None, -np.inf
+    # Smallest shifts first, so a tie keeps the smaller one.
+    for shift in sorted(range(-(n_planes // 2), n_planes // 2 + 1), key=abs):
+        part_a = layout_a[max(shift, 0):n_planes + min(shift, 0)]
+        part_b = layout_b[max(-shift, 0):n_planes - max(shift, 0)]
+        part_a = part_a - part_a.mean()
+        part_b = part_b - part_b.mean()
+        norm = math.sqrt(float((part_a**2).sum()) * float((part_b**2).sum()))
+        if norm == 0:
+            continue
+        score = float((part_a * part_b).sum()) / norm
+        if score > best_score + 1e-6:
+            best_shift, best_score = float(shift), score
+    return best_shift
 
 
 def estimate_global_shift(
@@ -333,27 +368,11 @@ def estimate_global_shift(
             summary["xy_fallback"] = True
             summary["xy_fallback_reason"] = type(exc).__name__
 
-    profile_a = _z_occupancy_profile(mask_a)
-    profile_b = _z_occupancy_profile(mask_b)
-    centered_a = profile_a - profile_a.mean()
-    centered_b = profile_b - profile_b.mean()
-    if (
-        not np.isfinite(centered_a).all()
-        or not np.isfinite(centered_b).all()
-        or np.allclose(centered_a, 0.0)
-        or np.allclose(centered_b, 0.0)
-    ):
+    shift_z = _estimate_z_shift(mask_a, mask_b, shift_yx)
+    if shift_z is None:
         shift_z = 0.0
         summary["z_fallback"] = True
-        summary["z_fallback_reason"] = "constant_profile"
-    else:
-        correlation = fftconvolve(centered_a, centered_b[::-1], mode="full")
-        if correlation.size == 0 or not np.isfinite(correlation).any():
-            shift_z = 0.0
-            summary["z_fallback"] = True
-            summary["z_fallback_reason"] = "nonfinite_correlation"
-        else:
-            shift_z = float(np.argmax(correlation) - (len(centered_b) - 1))
+        summary["z_fallback_reason"] = "no_comparable_occupancy"
 
     shift = np.asarray([shift_z, float(shift_yx[0]), float(shift_yx[1])], dtype=float)
     summary["shift_z"] = float(shift[0])

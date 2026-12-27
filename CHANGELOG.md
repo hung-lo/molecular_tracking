@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Matching results change: the coarse depth shift now compares the 3D ROI layout instead of the number of ROIs per plane, which could pick an impossible shift and leave a session pair almost unmatched (`affine_overlap_v2`; also used by the cross-laser mapper).
 - Matching results change: a clearly better image alignment is no longer rejected because it disagrees with strong matches from a much worse mask-only alignment. Session pairs that fell back to `legacy` for that reason now use the image alignment (`image_registration_v3`).
 - Added policy-aware daywise and graph matching support.
 - Added automatic QC integration for matching runs.

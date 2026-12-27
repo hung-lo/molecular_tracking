@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Matching results change: a clearly better image alignment is no longer rejected because it disagrees with strong matches from a much worse mask-only alignment. Session pairs that fell back to `legacy` for that reason now use the image alignment (`image_registration_v3`).
 - Added policy-aware daywise and graph matching support.
 - Added automatic QC integration for matching runs.
 - Added elapsed-day downstream analysis support.

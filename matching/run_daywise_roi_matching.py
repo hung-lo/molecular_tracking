@@ -573,6 +573,7 @@ def _select_registration_results(bundles, ordered_sessions, registration_mode, s
             "round_trip_error_max_um":selected_qc.get("inverse_error_max_um",0.),
             "direct_matches":len(result.balanced_matches),
             "strong_existing_count":selected_qc.get("strong_existing_count",0),
+            "strong_candidate_count":selected_qc.get("strong_candidate_count",0),
             "strong_retained_count":selected_qc.get("strong_retained_count",0),
             "strong_reassigned_count":selected_qc.get("strong_reassigned_count",0),
             "strong_lost_count":selected_qc.get("strong_lost_count",0),

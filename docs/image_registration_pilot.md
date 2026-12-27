@@ -108,6 +108,10 @@ Missing or unreadable red images and expected registration failures preserve the
 legacy mask match for that pair instead of aborting the complete run. Use
 `--registration-mode legacy` for the explicit mask-only escape hatch.
 
+The local field starts from the affine alignment, so production matching skips it when
+the affine step fails one of these checks. The exception is a lower match count: the
+local field is then still tried, and has to pass every check itself.
+
 These are engineering QC bounds, not validated biological accuracy thresholds.
 Correlation is measured on 30,000 fixed evaluation pixels distinct from the
 affine optimizer's samples; local-flow fitting nevertheless sees the images, so

@@ -426,7 +426,9 @@ def _match_pair_task(task):
                             bundle["conflicts"]["image_affine"] = identity_conflicts(
                                 legacy.balanced_matches,affine_result.balanced_matches)
                             if registration_mode == "image_affine_local":
-                                if affine_reasons:
+                                # Losing a few matches does not rule out the finer alignment,
+                                # which must pass the same checks on its own.
+                                if set(affine_reasons) - {"match_count_decreased"}:
                                     bundle["qc"]["image_affine_local"] = _registration_failure_qc(
                                         "image_affine_local", "local_unavailable_affine_qc_failed")
                                     bundle["conflicts"]["image_affine_local"] = pd.DataFrame()

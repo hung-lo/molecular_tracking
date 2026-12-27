@@ -25,7 +25,7 @@ from registration_kernels import optical_flow_tvl1, warp_labels
 REGISTRATION_MODES = ("legacy", "image_affine", "image_affine_local")
 DEFAULT_REGISTRATION_MODE = "image_affine_local"
 DEFAULT_LOCAL_SMOOTHING_UM = 15.0
-IMAGE_REGISTRATION_ALGORITHM_VERSION = "image_registration_v3"
+IMAGE_REGISTRATION_ALGORITHM_VERSION = "image_registration_v4"
 
 
 @dataclass

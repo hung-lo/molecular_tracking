@@ -532,7 +532,6 @@ molecular_tracking/
 ├── matching/        affine/graph matching, matching QC, evaluator, stitcher
 ├── plotting/        quick plots and raw-space validation figures
 ├── postprocessing/  Fucci/ECLIPSE and downstream trajectory analyses
-├── segmentation/    experimental faster Cellpose-SAM 3D and mask comparison
 ├── metadata/        project metadata
 ├── validation/      validation utilities/workflows
 ├── tools/           project/catalog/manifest helper CLIs
@@ -552,7 +551,6 @@ molecular_tracking/
 | Run graph matching directly | `matching/run_daywise_graph_matching.py` |
 | Evaluate canonical endpoints | `matching/evaluate_daywise_tracking.py` |
 | Evaluate opt-in image registration | `tools/evaluate_image_registration.py` |
-| Compare experimental packed Cellpose 3D with standard | `tools/compare_packed_cellpose.py` |
 | Run conservative endpoint stitching | `matching/run_endpoint_stitching.py` |
 | Fucci/ECLIPSE postprocessing | `postprocessing/` |
 
@@ -569,7 +567,6 @@ Start with:
 - `docs/daywise_pipeline.md` — extraction, completeness, and trajectory rules
 - `docs/daywise_matcher_evaluator.md` — endpoint evaluator
 - `docs/image_registration_pilot.md` — experimental image affine/local registration and fallback checks
-- `docs/packed_cellpose_3d.md` — experimental faster Cellpose-SAM 3D and how to compare it
 - `docs/daywise_endpoint_stitching.md` — conservative stitcher and benchmark guardrail
 - `docs/output_schema.md` — CSV/output schemas
 - `docs/fucci_color_state_postprocessing.md` — Fucci/ECLIPSE postprocessing

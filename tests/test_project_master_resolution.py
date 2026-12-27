@@ -2,6 +2,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+from matplotlib import pyplot as plt
 import pytest
 
 from dataset_catalog import build_manifest_plan
@@ -26,8 +27,10 @@ def test_project_master_resolution_records_catalog_provenance(tmp_path,monkeypat
     ready_manifest, ready = build_manifest_plan(config,rows,"m",1050,source_catalog=catalog)
     assert ready
     monkeypatch.setattr(master,"run_master_pipeline",lambda cfg:cfg)
+    plt.switch_backend("svg")
     resolved=master.main(["--project-config",str(config_path),"--mouse-id","m","--skip-matching-qc","--skip-quick-plots"])
     assert resolved.mode=="project"
+    assert plt.get_backend().lower()=="agg"
     assert Path(resolved.manifest) == ready_manifest
     assert ready_manifest.with_name("session_manifest_plan.csv").is_file()
     subset=master.main(["--project-config",str(config_path),"--mouse-id","m","--sessions","last:2","--skip-matching-qc","--skip-quick-plots"])

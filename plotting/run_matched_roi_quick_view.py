@@ -17,7 +17,7 @@ _CORE = str(Path(__file__).resolve().parent.parent / "core")
 if _CORE not in sys.path:
     sys.path.append(_CORE)
 
-from parallel_tasks import run_tasks
+from parallel_tasks import draw_off_screen, run_tasks
 
 def extract_centered_crop_with_padding(image_2d, *, center_y, center_x, height, width, fill_value=0):
     if height <= 0 or width <= 0: raise ValueError("crop dimensions must be positive")
@@ -484,6 +484,6 @@ def main(argv=None):
     ap=argparse.ArgumentParser(); ap.add_argument('--analysis-dir',required=True)
     g=ap.add_mutually_exclusive_group(required=True); g.add_argument('--cluster-id'); g.add_argument('--track-uid')
     ap.add_argument('--policy',choices=['high','balanced','graph'],default='high'); ap.add_argument('--output'); ap.add_argument('--render-z-radius','--z-radius',dest='render_z_radius',type=int,default=0); ap.add_argument('--lut-low-percentile',type=float,default=2.0); ap.add_argument('--lut-high-percentile',type=float,default=98.0)
-    a=ap.parse_args(argv); root=Path(a.analysis_dir); manifest=pd.read_csv(root/'session_manifest_resolved.csv'); raw=pd.read_csv(root/'matched_roi_intensity_results_raw.csv'); tracks=_tracks_from_raw_table(raw,a.policy)
+    a=ap.parse_args(argv); draw_off_screen(); root=Path(a.analysis_dir); manifest=pd.read_csv(root/'session_manifest_resolved.csv'); raw=pd.read_csv(root/'matched_roi_intensity_results_raw.csv'); tracks=_tracks_from_raw_table(raw,a.policy)
     out=Path(a.output or root/f"raw_roi_{a.policy}_{a.cluster_id or a.track_uid}.png"); plot_matched_roi_raw_slices(cluster_id=a.cluster_id,track_uid=a.track_uid,tracks_table=tracks,session_table=manifest,output_path=out,render_z_radius=a.render_z_radius,lut_low_percentile=a.lut_low_percentile,lut_high_percentile=a.lut_high_percentile)
 if __name__=='__main__': main()

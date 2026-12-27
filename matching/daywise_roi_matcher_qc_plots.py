@@ -20,7 +20,7 @@ for _import_dir in (_REPO_ROOT / "core", _REPO_ROOT / "matching"):
     if _import_dir_str not in sys.path:
         sys.path.append(_import_dir_str)
 
-from parallel_tasks import run_tasks
+from parallel_tasks import draw_off_screen, run_tasks
 
 
 @dataclass(frozen=True)
@@ -966,6 +966,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> Path:
     args = parse_args(argv)
+    draw_off_screen()
     config = DaywiseQCPlotConfig(
         match_dir=args.match_dir,
         output_dir=args.output_dir,

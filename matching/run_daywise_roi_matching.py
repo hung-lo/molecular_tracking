@@ -54,6 +54,7 @@ from image_registration import (
     restricted_transform,
 )
 from parallel_tasks import run_tasks
+from result_cache import ResultCache, code_identity
 from daywise_roi_matcher_qc_plots import DaywiseQCPlotConfig, generate_matching_qc
 from roi_track_graph import (
     build_cycle_consistency_tables,
@@ -350,12 +351,16 @@ def _prepare_red_image(red_path: Path | None, mask_shape: tuple[int, ...], spaci
 
 
 def _prepare_session_task(task):
-    """Do the per-session work once: ROI features and the red image used for registration."""
+    """Do the per-session work once: ROI features and the red image used for registration.
 
-    session_id, mask_path, red_path, spacing, registration_mode = task
+    ``features`` is given when an earlier run already measured them.
+    """
+
+    session_id, mask_path, red_path, spacing, features, wants_red = task
     mask = _load_mask_stack(mask_path)
-    features = extract_roi_features(mask, session_id=session_id, spacing=spacing)
-    red = None if registration_mode == "legacy" else _prepare_red_image(red_path, mask.shape, spacing)
+    if features is None:
+        features = extract_roi_features(mask, session_id=session_id, spacing=spacing)
+    red = _prepare_red_image(red_path, mask.shape, spacing) if wants_red else None
     return features, red
 
 
@@ -458,6 +463,23 @@ def _match_pair_task(task):
         del mask_a
         del mask_b
     return session_a, session_b, bundle, float(time.perf_counter() - pair_start_seconds)
+
+
+def _is_reusable(bundle: dict[str, object]) -> bool:
+    """A failed step may be temporary, such as an unreadable file, so it is never reused."""
+
+    reasons = {reason for qc in bundle["qc"].values() for reason in qc["transform_reasons"]}
+    return not any(reason in RED_FAILURE_REASONS or reason.endswith("_error") for reason in reasons)
+
+
+def _match_and_save_pair_task(task):
+    """Match one pair and keep the result for later runs when a cache is in use."""
+
+    pair_task, cache, key = task
+    result = _match_pair_task(pair_task)
+    if cache is not None and _is_reusable(result[2]):
+        cache.save("pair", key, result[2])
+    return result
 
 
 def _stage_transform_qc_valid(bundle, stage):
@@ -747,8 +769,13 @@ def run_daywise_roi_matching(
     qc_max_total_examples: int = 100,
     qc_random_seed: int = 0,
     require_qc_success: bool = False,
+    cache_dir: str | Path | None = None,
 ) -> Path:
-    """Run daywise ROI matching and export all canonical outputs."""
+    """Run daywise ROI matching and export all canonical outputs.
+
+    With ``cache_dir``, sessions and pairs that an earlier run already finished with
+    the same inputs, settings and code are read back instead of being calculated again.
+    """
 
     workflow_start_seconds = time.perf_counter()
     run_started_utc = datetime.now(timezone.utc).isoformat()
@@ -814,19 +841,74 @@ def run_daywise_roi_matching(
     resolved_manifest.to_csv(output_dir / "session_manifest_resolved.csv", index=False)
 
     stage_start_seconds = time.perf_counter()
+    ordered_sessions = [record.session_id for record in records]
+    session_pairs = [
+        (session_a, session_b, pair_gap)
+        for index_a, session_a in enumerate(ordered_sessions)
+        for pair_gap, session_b in enumerate(ordered_sessions[index_a + 1:index_a + max_pair_gap + 1], start=1)
+    ]
+    cache = ResultCache(cache_dir) if cache_dir is not None else None
+    session_keys: dict[str, dict[str, object]] = {}
+    pair_keys: dict[tuple[str, str], dict[str, object]] = {}
+    session_results: dict[str, tuple] = {}
+    pair_bundles: dict[tuple[str, str], dict[str, object]] = {}
+    pair_elapsed: dict[tuple[str, str], float] = {}
+    if cache is not None:
+        shared_key = {"code": code_identity(), "spacing": asdict(spacing)}
+        for session_id in ordered_sessions:
+            session_keys[session_id] = {**shared_key, "session": session_id, "mask": mask_hashes[session_id]}
+            features = cache.load("session", session_keys[session_id])
+            if features is not None:
+                session_results[session_id] = (features, None)
+        for session_a, session_b, pair_gap in session_pairs:
+            load_start_seconds = time.perf_counter()
+            key = pair_keys[(session_a, session_b)] = {
+                **shared_key,
+                "sessions": [session_a, session_b],
+                "pair_gap": pair_gap,
+                "masks": [mask_hashes[session_a], mask_hashes[session_b]],
+                "reds": [red_hashes.get(session_a), red_hashes.get(session_b)],
+                "params": asdict(params),
+                "registration_mode": registration_mode,
+                "registration_smoothing_um": float(registration_smoothing_um),
+            }
+            bundle = cache.load("pair", key)
+            if bundle is not None:
+                pair_bundles[(session_a, session_b)] = bundle
+                pair_elapsed[(session_a, session_b)] = time.perf_counter() - load_start_seconds
+        print(
+            f"[{format_duration_seconds(time.perf_counter() - run_start_seconds)}] Reusing "
+            f"{len(pair_bundles)} of {len(session_pairs)} session pairs from {cache.directory}",
+            flush=True,
+        )
+    pairs_reused = len(pair_bundles)
+    needs_red = set() if registration_mode == "legacy" else {
+        session for session_a, session_b, _ in session_pairs
+        if (session_a, session_b) not in pair_bundles for session in (session_a, session_b)
+    }
+    unprepared = [
+        record for record in records
+        if record.session_id not in session_results or record.session_id in needs_red
+    ]
+    for record, result in zip(unprepared, run_tasks(
+        _prepare_session_task,
+        [
+            (record.session_id, record.mask_path, record.red_image_path, spacing,
+             session_results.get(record.session_id, (None, None))[0], record.session_id in needs_red)
+            for record in unprepared
+        ],
+        pair_workers,
+    )):
+        if cache is not None and record.session_id not in session_results:
+            cache.save("session", session_keys[record.session_id], result[0])
+        session_results[record.session_id] = result
+
     feature_rows: list[pd.DataFrame] = []
     features_by_session: dict[str, pd.DataFrame] = {}
     input_hashes: list[dict[str, object]] = []
     prepared_red: dict[str, tuple] = {}
-    prepared_sessions = run_tasks(
-        _prepare_session_task,
-        [
-            (record.session_id, record.mask_path, record.red_image_path, spacing, registration_mode)
-            for record in records
-        ],
-        pair_workers,
-    )
-    for record, (feature_table, red_image) in zip(records, prepared_sessions):
+    for record in records:
+        feature_table, red_image = session_results[record.session_id]
         mask_hash = mask_hashes[record.session_id]
         prepared_red[record.session_id] = red_image
         feature_table = feature_table.copy()
@@ -851,22 +933,14 @@ def run_daywise_roi_matching(
     feature_loading_seconds = time.perf_counter() - stage_start_seconds
 
     pair_results: dict[tuple[str, str], PairMatchResult] = {}
-    pair_bundles: dict[tuple[str, str], dict[str, object]] = {}
-    pair_elapsed: dict[tuple[str, str], float] = {}
     pair_summaries: list[dict[str, object]] = []
     pair_transforms: list[dict[str, object]] = []
     candidate_rows: list[pd.DataFrame] = []
     session_by_id = {record.session_id: record for record in records}
-    ordered_sessions = [record.session_id for record in records]
 
-    pair_tasks = []
-    for index_a, session_a in enumerate(ordered_sessions):
-        for index_b in range(index_a + 1, min(len(ordered_sessions), index_a + max_pair_gap + 1)):
-            session_b = ordered_sessions[index_b]
-            pair_gap = index_b - index_a
-            if pair_gap < 1 or pair_gap > max_pair_gap:
-                continue
-            pair_tasks.append((
+    pair_tasks = [
+        (
+            (
                 session_a,
                 session_b,
                 pair_gap,
@@ -880,13 +954,21 @@ def run_daywise_roi_matching(
                 features_by_session[session_b],
                 registration_mode,
                 registration_smoothing_um,
-            ))
+            ),
+            cache,
+            pair_keys.get((session_a, session_b)),
+        )
+        for session_a, session_b, pair_gap in session_pairs
+        if (session_a, session_b) not in pair_bundles
+    ]
 
     stage_start_seconds = time.perf_counter()
-    for session_a, session_b, bundle, pair_elapsed_seconds in run_tasks(_match_pair_task, pair_tasks, pair_workers):
+    for session_a, session_b, bundle, pair_elapsed_seconds in run_tasks(_match_and_save_pair_task, pair_tasks, pair_workers):
         key = (session_a, session_b)
         pair_bundles[key] = bundle
         pair_elapsed[key] = float(pair_elapsed_seconds)
+    # Later steps number the pairs in this order, whether or not they were reused.
+    pair_bundles = {(session_a, session_b): pair_bundles[(session_a, session_b)] for session_a, session_b, _ in session_pairs}
 
     pair_results, registration_qc, registration_conflicts = _select_registration_results(
         pair_bundles, ordered_sessions, registration_mode, registration_smoothing_um,
@@ -1140,6 +1222,12 @@ def run_daywise_roi_matching(
             "pair_timings_seconds": pair_timings,
         },
     }
+    if cache is not None:
+        run_log_payload["result_cache"] = {
+            "directory": str(cache.directory),
+            "pairs_reused": pairs_reused,
+            "pairs_calculated": len(session_pairs) - pairs_reused,
+        }
     if registration_mode != "legacy":
         run_log_payload.update(
             {
@@ -1231,6 +1319,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--save-candidates", action="store_true", help="Write the full candidate table.")
     parser.add_argument("--overwrite", action="store_true", help="Overwrite an existing output directory.")
     parser.add_argument("--resume", action="store_true", help="Reuse a prior exact-matching output directory when possible.")
+    parser.add_argument("--cache-dir", default=None, help="Folder with finished pairs to reuse; new pairs are added to it.")
     parser.add_argument("--skip-qc", action="store_true", help="Skip automatic QC generation after matching.")
     parser.add_argument("--qc-output-dir", default=None, help="Directory for automatic QC outputs.")
     parser.add_argument("--qc-image-format", default="png", help="Image format for QC figures.")
@@ -1267,6 +1356,7 @@ def main(argv: list[str] | None = None) -> Path:
         qc_max_total_examples=int(args.qc_max_total_examples),
         qc_random_seed=int(args.qc_random_seed),
         require_qc_success=bool(args.require_qc_success),
+        cache_dir=args.cache_dir,
     )
     print(f"output_dir={output_dir}", flush=True)
     return output_dir

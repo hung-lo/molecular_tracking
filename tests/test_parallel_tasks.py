@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import signal
+import time
 
 import pandas as pd
 import pytest
 
-from parallel_tasks import run_tasks
+from parallel_tasks import BackgroundTask, run_tasks
 from run_matched_roi_quick_view import _tracks_from_raw_table, render_ranked_roi_batch
 from test_run_weekly_matched_output_quick_plots import _build_ranked_fallback_fixture
 
@@ -29,6 +31,60 @@ def test_run_tasks_keeps_order_and_uses_processes_only_when_asked() -> None:
 def test_run_tasks_reports_worker_errors() -> None:
     with pytest.raises(ValueError, match="negative task"):
         run_tasks(_describe, [1, -1], workers=2)
+
+
+def _stop_abruptly(workers: int, folder: Path) -> None:
+    if workers:
+        run_tasks(_outlive_parent, [(index, folder) for index in range(workers)], workers=workers)
+    os._exit(3)
+
+
+def _outlive_parent(task: tuple[int, Path]) -> None:
+    """Stop the parent process once every worker, which shares its files, is running."""
+
+    index, folder = task
+    (folder / str(os.getpid())).touch()
+    if index == 0:
+        while len(list(folder.iterdir())) < 2:
+            time.sleep(0.05)
+        os.kill(os.getppid(), signal.SIGKILL)
+    else:
+        time.sleep(1)
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def test_background_task_returns_values_and_raises_errors() -> None:
+    task = BackgroundTask(_describe, 4)
+    assert task.result()[0] == 8 and task.result()[1] != os.getpid()
+    assert BackgroundTask(_describe, 4, background=False).result() == (8, os.getpid())
+    failing = BackgroundTask(_describe, -1)
+    failing.wait()
+    with pytest.raises(ValueError, match="negative task"):
+        failing.result()
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_background_task_reports_a_process_that_was_stopped(workers: int, tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="stopped before it finished"):
+        BackgroundTask(_stop_abruptly, workers, tmp_path).result()
+
+    # Its workers must not stay behind, waiting for tasks that never come.
+    left = [int(path.name) for path in tmp_path.iterdir()]
+    assert len(left) == workers
+    deadline = time.monotonic() + 15
+    while left and time.monotonic() < deadline:
+        time.sleep(0.1)
+        left = [pid for pid in left if _is_running(pid)]
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)
+    assert not left
 
 
 def test_ranked_views_do_not_depend_on_worker_count(tmp_path: Path) -> None:

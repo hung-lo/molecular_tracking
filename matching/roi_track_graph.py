@@ -429,12 +429,14 @@ def build_cycle_consistency_tables(
     """Build aggregate and row-level cycle-consistency tables."""
 
     node_to_track_uid: dict[tuple[str, int], str] = {}
-    for _, row in tracks_table.iterrows():
-        track_uid = str(row["track_uid"])
+    if not tracks_table.empty:
+        track_uids = [str(track_uid) for track_uid in tracks_table["track_uid"]]
         for day_name in day_names:
-            value = row.get(f"{day_name}_roi", pd.NA)
-            if pd.notna(value):
-                node_to_track_uid[(day_name, int(value))] = track_uid
+            if f"{day_name}_roi" not in tracks_table:
+                continue
+            labels = tracks_table[f"{day_name}_roi"]
+            for row in np.flatnonzero(labels.notna()):
+                node_to_track_uid[(day_name, int(labels.iat[row]))] = track_uids[row]
 
     summary_rows: list[dict[str, object]] = []
     detail_rows: list[dict[str, object]] = []

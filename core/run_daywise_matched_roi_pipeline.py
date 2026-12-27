@@ -36,6 +36,7 @@ from roi_log_ratio_analysis import (
     summarize_residual_sign_changes,
     wide_table_from_long_table,
 )
+from parallel_tasks import run_tasks
 from session_manifest import SessionRecord, load_session_manifest, validate_manifest_for_intensity
 from session_population_normalization import (
     extract_session_population,
@@ -965,8 +966,16 @@ def _write_summary_markdown(
     (output_dir / "SUMMARY.md").write_text("\n".join(summary_lines), encoding="utf-8")
 
 
+def _write_table(task: tuple[Path, pd.DataFrame]) -> None:
+    path, table = task
+    table.to_csv(path, index=False)
+
+
 def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, workers: int = 1) -> Path:
-    """Run extraction; ``workers`` processes measure sessions and never change results."""
+    """Run extraction; ``workers`` processes measure sessions and write tables.
+
+    Results do not depend on ``workers``.
+    """
 
     pipeline_start_seconds = time.perf_counter()
     stage_durations_seconds: dict[str, float] = {}
@@ -1285,46 +1294,52 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
         })
     session_coverage_qc = pd.DataFrame(coverage_rows)
 
-    raw_table.to_csv(output_dir / "matched_roi_intensity_results_raw.csv", index=False)
-    corrected_table.to_csv(output_dir / "matched_roi_intensity_results_dark_corrected.csv", index=False)
-    geometry_long.to_csv(output_dir / "matched_roi_geometry_qc_long.csv", index=False)
-    matched_tracks.to_csv(output_dir / "matched_track_qc_summary.csv", index=False)
-    roi_day_table.to_csv(output_dir / "matched_roi_day_table_all.csv", index=False)
-    complete_table.to_csv(output_dir / "matched_roi_day_table_complete.csv", index=False)
-    all_metrics_table.to_csv(output_dir / "matched_roi_log_ratio_metrics_all_observed.csv", index=False)
-    metrics_table.to_csv(output_dir / "matched_roi_log_ratio_metrics_complete.csv", index=False)
-    session_population.to_csv(output_dir / "matched_session_population_roi_metrics.csv", index=False)
-    signal_qc_summary.to_csv(output_dir / "matched_session_population_signal_qc_summary.csv", index=False)
-    fit_summary.to_csv(output_dir / "matched_daywise_green_red_linear_fit_summary.csv", index=False)
-    session_coverage_qc.to_csv(output_dir / "session_coverage_fit_qc.csv", index=False)
-    window_ranking.to_csv(output_dir / "longest_supported_window_ranking.csv", index=False)
-    window_tracks.to_csv(output_dir / "matched_roi_tracks_longest_supported_window.csv", index=False)
-    window_metrics.to_csv(output_dir / "matched_roi_metrics_longest_supported_window.csv", index=False)
     (output_dir / "longest_supported_window.json").write_text(
         json.dumps(window_selection, indent=2, sort_keys=True), encoding="utf-8",
     )
-    sensitivity_fit_summary.to_csv(output_dir / "matched_daywise_green_red_linear_fit_summary_complete_track_sensitivity.csv", index=False)
-    sensitivity_residual_table.to_csv(output_dir / "matched_roi_metrics_with_complete_track_fit_residuals_sensitivity.csv", index=False)
-    residual_all_observed.to_csv(output_dir / "matched_roi_metrics_with_session_normalized_residuals_all_observed.csv", index=False)
-    residual_table.to_csv(output_dir / "matched_roi_metrics_with_green_red_fit_residuals.csv", index=False)
-    residual_summary.to_csv(output_dir / "matched_roi_residual_sign_change_summary.csv", index=False)
+    output_tables: dict[str, pd.DataFrame] = {
+        "matched_roi_intensity_results_raw.csv": raw_table,
+        "matched_roi_intensity_results_dark_corrected.csv": corrected_table,
+        "matched_roi_geometry_qc_long.csv": geometry_long,
+        "matched_track_qc_summary.csv": matched_tracks,
+        "matched_roi_day_table_all.csv": roi_day_table,
+        "matched_roi_day_table_complete.csv": complete_table,
+        "matched_roi_log_ratio_metrics_all_observed.csv": all_metrics_table,
+        "matched_roi_log_ratio_metrics_complete.csv": metrics_table,
+        "matched_session_population_roi_metrics.csv": session_population,
+        "matched_session_population_signal_qc_summary.csv": signal_qc_summary,
+        "matched_daywise_green_red_linear_fit_summary.csv": fit_summary,
+        "session_coverage_fit_qc.csv": session_coverage_qc,
+        "longest_supported_window_ranking.csv": window_ranking,
+        "matched_roi_tracks_longest_supported_window.csv": window_tracks,
+        "matched_roi_metrics_longest_supported_window.csv": window_metrics,
+        "matched_daywise_green_red_linear_fit_summary_complete_track_sensitivity.csv": sensitivity_fit_summary,
+        "matched_roi_metrics_with_complete_track_fit_residuals_sensitivity.csv": sensitivity_residual_table,
+        "matched_roi_metrics_with_session_normalized_residuals_all_observed.csv": residual_all_observed,
+        "matched_roi_metrics_with_green_red_fit_residuals.csv": residual_table,
+        "matched_roi_residual_sign_change_summary.csv": residual_summary,
+        "review_flagged_tracks.csv": review_flagged,
+        "filter_step_counts_with_percentages.csv": filter_counts,
+        "policy_status.csv": policy_status,
+        "primary_final_tracks.csv": primary_final,
+        "primary_final_strict_tracks.csv": primary_final_strict,
+        "matched_roi_metrics_primary_final.csv": primary_final_metrics,
+        "matched_roi_metrics_primary_final_strict.csv": primary_final_strict_metrics,
+        "matched_roi_metrics_primary_final_with_green_red_fit_residuals.csv": primary_final_residuals,
+        "matched_roi_trajectory_eligibility.csv": trajectory_eligibility,
+        "matched_roi_trajectory_observations_eligible.csv": eligible_observations,
+    }
     if "high" in requested_policies:
-        primary_matching.to_csv(output_dir / "primary_high_complete_matching.csv", index=False)
-        primary_full_qc.to_csv(output_dir / "primary_high_complete_full_qc.csv", index=False)
-        one_gap_high.to_csv(output_dir / "sensitivity_high_one_internal_gap.csv", index=False)
+        output_tables.update({
+            "primary_high_complete_matching.csv": primary_matching,
+            "primary_high_complete_full_qc.csv": primary_full_qc,
+            "sensitivity_high_one_internal_gap.csv": one_gap_high,
+        })
     if "balanced" in requested_policies:
-        sensitivity_complete.to_csv(output_dir / "sensitivity_balanced_complete.csv", index=False)
-        one_gap_balanced.to_csv(output_dir / "sensitivity_balanced_one_internal_gap.csv", index=False)
-    review_flagged.to_csv(output_dir / "review_flagged_tracks.csv", index=False)
-    filter_counts.to_csv(output_dir / "filter_step_counts_with_percentages.csv", index=False)
-    policy_status.to_csv(output_dir / "policy_status.csv", index=False)
-    primary_final.to_csv(output_dir / "primary_final_tracks.csv", index=False)
-    primary_final_strict.to_csv(output_dir / "primary_final_strict_tracks.csv", index=False)
-    primary_final_metrics.to_csv(output_dir / "matched_roi_metrics_primary_final.csv", index=False)
-    primary_final_strict_metrics.to_csv(output_dir / "matched_roi_metrics_primary_final_strict.csv", index=False)
-    primary_final_residuals.to_csv(output_dir / "matched_roi_metrics_primary_final_with_green_red_fit_residuals.csv", index=False)
-    trajectory_eligibility.to_csv(output_dir / "matched_roi_trajectory_eligibility.csv", index=False)
-    eligible_observations.to_csv(output_dir / "matched_roi_trajectory_observations_eligible.csv", index=False)
+        output_tables.update({
+            "sensitivity_balanced_complete.csv": sensitivity_complete,
+            "sensitivity_balanced_one_internal_gap.csv": one_gap_balanced,
+        })
     matrix_files = {
         "raw": "matched_roi_trajectory_signed_distance_matrix.csv",
         "mask": "matched_roi_trajectory_observation_mask.csv",
@@ -1336,7 +1351,13 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
         "complete_centering": "matched_roi_pca_complete_case_centering_summary.csv",
     }
     for key, filename in matrix_files.items():
-        matrices[key].to_csv(output_dir / filename, index=False)
+        output_tables[filename] = matrices[key]
+    # Largest first, so that one big table does not start last and hold everything up.
+    run_tasks(
+        _write_table,
+        sorted(((output_dir / name, table) for name, table in output_tables.items()), key=lambda item: -item[1].size),
+        workers,
+    )
 
     warnings: list[str] = []
     if not qc_config.is_configured:

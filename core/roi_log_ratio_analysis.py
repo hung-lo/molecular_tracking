@@ -813,13 +813,13 @@ def summarize_residual_sign_changes(
         raise ValueError(f"Missing required columns: {missing_str}")
 
     summary_rows: list[dict[str, object]] = []
-    for roi_id, roi_table in residual_table.groupby("roi_id", sort=True):
-        order_columns = [column for column in ("session_index", "day") if column in roi_table]
-        roi_table = roi_table.sort_values(order_columns or ["day"], kind="stable").reset_index(drop=True)
-        numeric_values = pd.to_numeric(roi_table[residual_column], errors="coerce").to_numpy(dtype=float)
-        finite_mask = np.isfinite(numeric_values)
-        finite_values = numeric_values[finite_mask]
-        finite_days = roi_table.loc[finite_mask, "day"].tolist()
+    ordered, roi_rows = _rows_by_roi(
+        residual_table, [column for column in ("session_index", "day") if column in residual_table])
+    residuals = pd.to_numeric(ordered[residual_column], errors="coerce").to_numpy(dtype=float)
+    days = ordered["day"].tolist()
+    for roi_id, rows in roi_rows:
+        finite_mask = np.isfinite(residuals[rows])
+        finite_values = residuals[rows][finite_mask]
         missing_count = int((~finite_mask).sum())
         spanning_gap_comparisons = int(
             np.sum(np.diff(np.flatnonzero(finite_mask)) > 1)
@@ -837,7 +837,7 @@ def summarize_residual_sign_changes(
             minimum = float(np.min(finite_values))
             maximum = float(np.max(finite_values))
             last_value = float(finite_values[-1])
-            last_day = finite_days[-1]
+            last_day = days[rows.start + int(np.flatnonzero(finite_mask)[-1])]
             status = "estimable"
             reason = ""
         else:
@@ -964,13 +964,20 @@ def summarize_roi_metrics(roi_metrics: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(f"Missing required columns: {missing_str}")
 
     summaries: list[dict[str, float | int]] = []
-    for roi_id, roi_table in roi_metrics.groupby("roi_id", sort=True):
-        roi_table = roi_table.sort_values("day").reset_index(drop=True)
-        day0_rows = roi_table.loc[roi_table["day"].eq(0)]
-        day0 = day0_rows.iloc[0] if not day0_rows.empty else None
-        valid_delta = roi_table.loc[np.isfinite(pd.to_numeric(roi_table["delta_log2_green_over_red"], errors="coerce"))]
-        delta_values = valid_delta["delta_log2_green_over_red"].astype(float).to_numpy()
-        day_values = valid_delta["day"].to_numpy()
+    ordered, roi_rows = _rows_by_roi(roi_metrics, ["day"])
+    days = ordered["day"].to_numpy()
+    is_day0 = ordered["day"].eq(0).to_numpy(dtype=bool, na_value=False)
+    deltas = pd.to_numeric(ordered["delta_log2_green_over_red"], errors="coerce").to_numpy(dtype=float)
+    has_delta = np.isfinite(deltas)
+    red, green, brightness, log_ratio = (
+        ordered[column].to_numpy(dtype=float)
+        for column in ("red", "green", "brightness", "log2_green_over_red")
+    )
+    for roi_id, rows in roi_rows:
+        day0_rows = np.flatnonzero(is_day0[rows])
+        day0 = rows.start + day0_rows[0] if len(day0_rows) else None
+        delta_values = deltas[rows][has_delta[rows]]
+        day_values = days[rows][has_delta[rows]]
         if len(delta_values):
             min_delta_index = int(np.argmin(delta_values))
             min_delta = float(delta_values[min_delta_index])
@@ -981,24 +988,22 @@ def summarize_roi_metrics(roi_metrics: pd.DataFrame) -> pd.DataFrame:
         else:
             min_delta = max_delta = delta_range = final_delta = np.nan
             day_of_min = np.nan
-        day0_red = float(day0["red"]) if day0 is not None else np.nan
-        day0_green = float(day0["green"]) if day0 is not None else np.nan
-        day0_brightness = float(day0["brightness"]) if day0 is not None else np.nan
-        day0_log_ratio = float(day0["log2_green_over_red"]) if day0 is not None else np.nan
+        day0_red, day0_green, day0_brightness, day0_log_ratio = (
+            float(values[day0]) if day0 is not None else np.nan
+            for values in (red, green, brightness, log_ratio)
+        )
 
         summaries.append(
             {
                 "roi_id": int(roi_id),
-                "n_days": int(len(roi_table)),
+                "n_days": rows.stop - rows.start,
                 "day0_red": day0_red,
                 "day0_green": day0_green,
                 "day0_brightness": day0_brightness,
                 "day0_log2_green_over_red": day0_log_ratio,
-                "red_cv": _coefficient_of_variation(roi_table["red"].to_numpy()),
-                "green_cv": _coefficient_of_variation(roi_table["green"].to_numpy()),
-                "brightness_cv": _coefficient_of_variation(
-                    roi_table["brightness"].to_numpy()
-                ),
+                "red_cv": _coefficient_of_variation(red[rows]),
+                "green_cv": _coefficient_of_variation(green[rows]),
+                "brightness_cv": _coefficient_of_variation(brightness[rows]),
                 "min_delta_log2_green_over_red": min_delta,
                 "day_of_min_delta": day_of_min,
                 "max_delta_log2_green_over_red": max_delta,
@@ -1103,52 +1108,60 @@ def summarize_window_metrics_for_ranking(
 
     baseline_index = indices[0]
     summaries: list[dict[str, object]] = []
-    for roi_id, group in data.groupby("roi_id", sort=True):
-        group = group.sort_values("session_index", kind="stable").reset_index(drop=True)
-        valid_group = group.loc[group["_ranking_signal_valid"]].copy()
-        baseline_rows = valid_group.loc[valid_group["session_index"].eq(baseline_index)]
+    data, roi_rows = _rows_by_roi(data, ["session_index"])
+    valid = data["_ranking_signal_valid"].to_numpy(dtype=bool, na_value=False)
+    sessions = data["session_index"].to_numpy()
+    red, green, brightness, log_ratio, deltas = (
+        data[column].to_numpy(dtype=float)
+        for column in ("red", "green", "brightness", "log2_green_over_red", delta_column)
+    )
+    identity_columns = [column for column in ("track_uid", "cluster_id", "match_policy") if column in data]
+    shape_columns = [
+        column for column in ("proj_area_px", "circularity", "solidity", "axis_ratio", "shape_qc_pass")
+        if column in data
+    ]
+    for roi_id, rows in roi_rows:
+        valid_rows = rows.start + np.flatnonzero(valid[rows])
+        baseline_rows = valid_rows[sessions[valid_rows] == baseline_index]
         if len(baseline_rows) != 1:
             continue
-        baseline = baseline_rows.iloc[0]
-        post = valid_group.loc[valid_group["session_index"].gt(baseline_index)]
-        if post.empty:
+        baseline = int(baseline_rows[0])
+        n_post = int(np.sum(sessions[valid_rows] > baseline_index))
+        if not n_post:
             continue
-        valid_delta = valid_group.loc[np.isfinite(valid_group[delta_column])]
-        if valid_delta.empty or not np.isfinite(float(baseline["log2_green_over_red"])):
+        delta_rows = valid_rows[np.isfinite(deltas[valid_rows])]
+        if not len(delta_rows) or not np.isfinite(log_ratio[baseline]):
             continue
-        delta_values = valid_delta[delta_column].astype(float).to_numpy()
-        session_values = valid_delta["session_index"].astype(int).to_numpy()
+        delta_values = deltas[delta_rows]
         min_pos = int(np.argmin(delta_values))
         summary: dict[str, object] = {
             "roi_id": int(roi_id),
-            "n_days": int(len(group)),
-            "n_valid_postbaseline_observations": int(len(post)),
-            "day0_red": float(baseline["red"]),
-            "day0_green": float(baseline["green"]),
-            "day0_brightness": float(baseline["brightness"]),
-            "day0_log2_green_over_red": float(baseline["log2_green_over_red"]),
-            "ranking_baseline_red": float(baseline["red"]),
-            "ranking_baseline_green": float(baseline["green"]),
-            "ranking_baseline_brightness": float(baseline["brightness"]),
-            "ranking_baseline_log2_green_over_red": float(baseline["log2_green_over_red"]),
+            "n_days": rows.stop - rows.start,
+            "n_valid_postbaseline_observations": n_post,
+            "day0_red": float(red[baseline]),
+            "day0_green": float(green[baseline]),
+            "day0_brightness": float(brightness[baseline]),
+            "day0_log2_green_over_red": float(log_ratio[baseline]),
+            "ranking_baseline_red": float(red[baseline]),
+            "ranking_baseline_green": float(green[baseline]),
+            "ranking_baseline_brightness": float(brightness[baseline]),
+            "ranking_baseline_log2_green_over_red": float(log_ratio[baseline]),
             "window_baseline_session_index": baseline_index,
-            "window_baseline_session_id": str(baseline["session_id"]),
-            "window_baseline_acquisition_date": baseline.get("acquisition_date", ""),
-            "red_cv": _coefficient_of_variation(valid_group["red"].to_numpy(dtype=float)),
-            "green_cv": _coefficient_of_variation(valid_group["green"].to_numpy(dtype=float)),
-            "brightness_cv": _coefficient_of_variation(valid_group["brightness"].to_numpy(dtype=float)),
+            "window_baseline_session_id": str(data["session_id"].iat[baseline]),
+            "window_baseline_acquisition_date": (
+                data["acquisition_date"].iat[baseline] if "acquisition_date" in data else ""
+            ),
+            "red_cv": _coefficient_of_variation(red[valid_rows]),
+            "green_cv": _coefficient_of_variation(green[valid_rows]),
+            "brightness_cv": _coefficient_of_variation(brightness[valid_rows]),
             "min_delta_log2_green_over_red": float(delta_values[min_pos]),
-            "day_of_min_delta": int(session_values[min_pos]),
+            "day_of_min_delta": int(sessions[delta_rows[min_pos]]),
             "max_delta_log2_green_over_red": float(np.max(delta_values)),
             "delta_log2_range": float(np.max(delta_values) - np.min(delta_values)),
             "day_last_delta_log2_green_over_red": float(delta_values[-1]),
         }
-        for column in ("track_uid", "cluster_id", "match_policy"):
-            if column in group:
-                summary[column] = baseline[column]
-        for column in ("proj_area_px", "circularity", "solidity", "axis_ratio", "shape_qc_pass"):
-            if column in group:
-                summary[column] = group[column].iloc[0]
+        summary.update({column: data[column].iat[baseline] for column in identity_columns})
+        summary.update({column: data[column].iat[rows.start] for column in shape_columns})
         summaries.append(summary)
     return pd.DataFrame(summaries).sort_values("roi_id").reset_index(drop=True) if summaries else pd.DataFrame()
 
@@ -2320,9 +2333,20 @@ def _coefficient_of_variation(values: np.ndarray) -> float:
 
     values = np.asarray(values, dtype=float)
     mean_value = float(np.mean(values))
-    if np.isclose(mean_value, 0.0):
+    if abs(mean_value) <= 1e-8:
         return float("nan")
     return float(np.std(values, ddof=0) / mean_value)
+
+
+def _rows_by_roi(table: pd.DataFrame, order_columns: list[str]) -> tuple[pd.DataFrame, list[tuple[object, slice]]]:
+    """Sort rows by ROI, then ``order_columns``; return them with each ROI's row range."""
+
+    table = table.loc[table["roi_id"].notna()].sort_values(["roi_id", *order_columns], kind="stable")
+    roi_ids = table["roi_id"].to_numpy()
+    if not len(roi_ids):
+        return table, []
+    edges = [0, *(np.flatnonzero(roi_ids[1:] != roi_ids[:-1]) + 1).tolist(), len(roi_ids)]
+    return table, [(roi_ids[start], slice(start, stop)) for start, stop in zip(edges, edges[1:])]
 
 
 def _count_thresholded_sign_changes(

@@ -674,6 +674,7 @@ def _generate_spatial_pair_qc(
     include_skip_pairs: bool = False,
     profile: dict[str, float] | None = None,
     workers: int = 1,
+    run_log: dict[str, object] | None = None,
 ) -> list[Path]:
     manifest = _load_csv(match_dir, "session_manifest_resolved.csv")
     features_by_session = _load_pair_features(match_dir)
@@ -703,7 +704,8 @@ def _generate_spatial_pair_qc(
     rows["accepted_for_track"] = rows["accepted_graph"]
     rows["rejection_reason"] = rows.apply(lambda r: "" if r.accepted_for_track else _candidate_rejection_reason(r), axis=1)
     paths=[]; summaries=[]; (output_dir / "pair_examples" / "large_z_shift").mkdir(parents=True, exist_ok=True); tables_dir=output_dir / "tables"
-    run_log = _load_json(match_dir, "run_log.json")
+    if run_log is None:
+        run_log = _load_json(match_dir, "run_log.json")
     z_spacing = run_log.get("spacing", {}).get("z_um") if isinstance(run_log.get("spacing"), dict) else None
     shape_cache: dict[str, tuple[int, int]] = {}
     pairs = []
@@ -745,7 +747,31 @@ def _generate_spatial_pair_qc(
     return paths
 
 
-def generate_matching_qc(config: MatchingQCConfig) -> dict[str, Path]:
+QC_INPUT_TABLES = (
+    "pairwise_summary", "pairwise_summary_graph",
+    "pairwise_matches_high", "pairwise_matches_balanced", "pairwise_matches_graph",
+    "pairwise_candidates",
+    "tracks_high", "tracks_balanced", "tracks_graph",
+    "cycle_consistency_high", "cycle_consistency_balanced", "cycle_consistency_graph",
+    "track_length_summary", "track_length_summary_graph",
+)
+
+
+def load_matching_qc_inputs(match_dir: str | Path) -> dict[str, object]:
+    """Read the tables that QC draws, plus the run log.
+
+    A caller that goes on to change files in ``match_dir`` while QC is running passes
+    these to :func:`generate_matching_qc`, so QC shows the tables as they were.
+    """
+
+    match_dir = Path(match_dir).resolve()
+    tables: dict[str, object] = {name: _load_csv(match_dir, f"{name}.csv") for name in QC_INPUT_TABLES}
+    return {**tables, "run_log": _load_json(match_dir, "run_log.json")}
+
+
+def generate_matching_qc(
+    config: MatchingQCConfig, inputs: dict[str, object] | None = None
+) -> dict[str, Path]:
     started = time.perf_counter()
     match_dir = Path(config.match_dir).resolve()
     if not match_dir.exists():
@@ -753,20 +779,16 @@ def generate_matching_qc(config: MatchingQCConfig) -> dict[str, Path]:
     output_dir = Path(config.output_dir).resolve() if config.output_dir else match_dir / "qc"
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    pairwise_summary = _load_csv(match_dir, "pairwise_summary.csv")
-    pairwise_summary_graph = _load_csv(match_dir, "pairwise_summary_graph.csv")
-    pairwise_matches_high = _load_csv(match_dir, "pairwise_matches_high.csv")
-    pairwise_matches_balanced = _load_csv(match_dir, "pairwise_matches_balanced.csv")
-    pairwise_matches_graph = _load_csv(match_dir, "pairwise_matches_graph.csv")
-    pairwise_candidates = _load_csv(match_dir, "pairwise_candidates.csv")
-    tracks_high = _load_csv(match_dir, "tracks_high.csv")
-    tracks_balanced = _load_csv(match_dir, "tracks_balanced.csv")
-    tracks_graph = _load_csv(match_dir, "tracks_graph.csv")
-    cycle_high = _load_csv(match_dir, "cycle_consistency_high.csv")
-    cycle_balanced = _load_csv(match_dir, "cycle_consistency_balanced.csv")
-    cycle_graph = _load_csv(match_dir, "cycle_consistency_graph.csv")
-    track_length_summary = _load_csv(match_dir, "track_length_summary.csv")
-    track_length_summary_graph = _load_csv(match_dir, "track_length_summary_graph.csv")
+    if inputs is None:
+        inputs = load_matching_qc_inputs(match_dir)
+    (
+        pairwise_summary, pairwise_summary_graph,
+        pairwise_matches_high, pairwise_matches_balanced, pairwise_matches_graph,
+        pairwise_candidates,
+        tracks_high, tracks_balanced, tracks_graph,
+        cycle_high, cycle_balanced, cycle_graph,
+        track_length_summary, track_length_summary_graph,
+    ) = (inputs[name] for name in QC_INPUT_TABLES)
 
     pairwise_summary_long = _build_pairwise_summary_long(pairwise_summary, pairwise_summary_graph)
     pairwise_matches_all = pd.concat(
@@ -798,6 +820,7 @@ def generate_matching_qc(config: MatchingQCConfig) -> dict[str, Path]:
                     include_skip_pairs=bool(config.include_skip_pairs),
                     profile=qc_profile,
                     workers=int(config.workers),
+                    run_log=inputs["run_log"],
                 )
             )
         saved_paths.extend(

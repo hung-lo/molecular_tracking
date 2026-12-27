@@ -15,8 +15,8 @@ The DINO models need DINOv3, which Cellpose does not install. The command needs 
 python -m pip install git+https://github.com/facebookresearch/dinov3
 ```
 
-Check the plan first. This prints the number of runs and the model files that will be downloaded, tests
-DINOv3 and the GPU, and stops:
+Check the plan first. This prints the number of runs and the model files that will be downloaded, checks
+the stacks against an existing folder, tests DINOv3 and the GPU, and stops:
 
 ```bash
 python tools/compare_cellpose_models.py segment "path/to/red_1.tif" "path/to/red_2.tif" "path/to/red_3.tif" --plan-only
@@ -40,6 +40,13 @@ python tools/compare_cellpose_models.py segment "path/to/red_1.tif" "path/to/red
   `cpsam_v2` is always included, and new variants can be added to an existing folder later.
 - **Stopping and failures:** run the same command again. Finished masks are reused, and only missing or failed
   runs are repeated. One failed variant does not stop the others.
+- **Changed files:** a mask that was edited or removed is segmented again, so save your own edits elsewhere.
+  The match step stops if a copied red stack was changed.
+- **Other batch size:** finished runs are kept, so a run that failed for lack of memory can be repeated with
+  a smaller batch. The plan and the report show the batch size of each run. To time finished runs again,
+  add `--name another_folder`.
+- **Other Cellpose, PyTorch, GPU or model file:** a folder with finished runs is refused. Add
+  `--name another_folder`.
 - **Another set of stacks:** add `--name another_folder`.
 - **Disk space:** about 100 MB per run and per stack at 41 x 768 x 1536, so about 1.8 GB for the default.
 

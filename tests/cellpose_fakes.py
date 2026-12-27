@@ -36,6 +36,17 @@ def label_stack(session: int, radius: float) -> np.ndarray:
     return masks
 
 
+def empty_labels(path) -> None:
+    """Set every pixel to zero without changing the file's size."""
+    import tifffile
+
+    size = path.stat().st_size
+    pixels = tifffile.memmap(path, mode="r+")
+    pixels[:] = 0
+    pixels.flush()
+    assert path.stat().st_size == size
+
+
 class FakeNet:
     """Uphill flows and a brightness threshold: enough for Cellpose to form cells from blobs."""
 

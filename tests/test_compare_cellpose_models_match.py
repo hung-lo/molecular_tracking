@@ -9,7 +9,7 @@ import sys
 import pytest
 import tifffile
 
-from cellpose_fakes import cell_centers, label_stack, red_stack
+from cellpose_fakes import cell_centers, empty_labels, label_stack, red_stack
 from tools import compare_cellpose_models as tool
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,7 +20,7 @@ def _finish(comparison: tool.Comparison, variant: tool.Variant, session: int, ra
     path = comparison.mask_path(variant, session)
     path.parent.mkdir(parents=True)
     tifffile.imwrite(path, label_stack(session, radius), photometric="minisblack", metadata={"axes": "ZYX"})
-    tool._write_json(path.with_name("result.json"), {"mask_bytes": path.stat().st_size})
+    tool._write_json(path.with_name("result.json"), {"mask_sha256": tool._sha256(path)})
 
 
 def _comparison(tmp_path: Path, sessions: int) -> tool.Comparison:
@@ -105,11 +105,29 @@ def test_one_failed_variant_keeps_the_others_and_pairs_are_reused(tmp_path, monk
 def test_chance_control_also_works_with_the_mask_only_alignment(tmp_path) -> None:
     comparison = _comparison(tmp_path, 2)
     tifffile.imwrite(comparison.red_path(2), red_stack(2)[:, :-10], photometric="minisblack")  # unusable
+    comparison.plan["sessions"][1]["red_sha256"] = tool._sha256(comparison.red_path(2))
+    tool._write_json(comparison.folder / tool.PLAN_FILE, comparison.plan)
     tool.main(["match", str(comparison.folder), "--workers", "1"])
     report = next(comparison.folder.glob("match_report_*.md")).read_text()
     assert "| cpsam_v2 | 1-2 | legacy (restricted_affine) | red_grid_incompatible" in report
     row = next(line for line in report.splitlines() if line.startswith("| cpsam_v2 | 1-2 | 1")).split(" | ")
     assert float(row[5].rstrip("%")) > 95 > 30 > float(row[6].rstrip("%"))
+
+
+def test_changed_files_are_not_matched(tmp_path, monkeypatch) -> None:
+    comparison = _comparison(tmp_path, 2)
+    matched = []
+    monkeypatch.setattr(tool, "_match_variant", lambda comparison, variant, *_: matched.append(variant) or {"pairs": [], "cycle": None})
+    empty_labels(comparison.mask_path(LARGE, 2))
+    assert tool.main(["match", str(comparison.folder)]) == 1
+    assert matched == [SMALL]
+    report = next(comparison.folder.glob("match_report_*.md")).read_text()
+    assert "- cpdino-vitb, 128 px: no finished mask for session 2 (changed or removed after it was made: 2)" in report
+
+    empty_labels(comparison.red_path(1))
+    with pytest.raises(SystemExit, match="session_1/red.tif is missing or was changed"):
+        tool.main(["match", str(comparison.folder)])
+    assert matched == [SMALL]
 
 
 def test_match_refuses_other_folders_and_single_sessions(tmp_path) -> None:

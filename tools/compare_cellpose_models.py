@@ -16,6 +16,7 @@ import argparse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 import gc
 import hashlib
 import json
@@ -99,6 +100,13 @@ REFERENCE_VARIANT = Variant(REFERENCE, 256)
 
 
 def _sha256(path: Path) -> str:
+    """Hash the file's contents. A file is read again only if it changed since the last call."""
+    stat = path.stat()
+    return _read_sha256(path, stat.st_size, stat.st_mtime_ns)
+
+
+@lru_cache(maxsize=None)
+def _read_sha256(path: Path, _size: int, _modified_ns: int) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         while block := handle.read(1 << 22):
@@ -160,10 +168,18 @@ class Comparison:
         return self.run_folder(variant, session) / "mask.tif"
 
     def result(self, variant: Variant, session: int) -> dict | None:
-        """The finished run, or None. result.json is written last, after the mask."""
+        """The finished run, or None if its mask is not the one that was measured.
+
+        result.json is written last, after the mask.
+        """
         result = _read_json(self.run_folder(variant, session) / "result.json")
         mask = self.mask_path(variant, session)
-        return result if result and mask.is_file() and mask.stat().st_size == result["mask_bytes"] else None
+        return result if result and mask.is_file() and _sha256(mask) == result["mask_sha256"] else None
+
+    def lost_its_mask(self, variant: Variant, session: int) -> bool:
+        """Whether a run was finished, but its mask has since been changed or removed."""
+        return ((self.run_folder(variant, session) / "result.json").is_file()
+                and self.result(variant, session) is None)
 
     def failure(self, variant: Variant, session: int) -> str | None:
         failed = _read_json(self.run_folder(variant, session) / "failure.json")
@@ -177,8 +193,8 @@ def _stack_shape(path: Path) -> tuple[int, ...]:
         return tuple(tif.series[0].shape)
 
 
-def open_comparison(folder: Path, stacks: list[Path], variants: list[Variant], min_size: int) -> Comparison:
-    """Create the folder, or continue in it if it was made from the same stacks and settings."""
+def plan_comparison(folder: Path, stacks: list[Path], min_size: int) -> dict:
+    """Describe the stacks and settings. Raises ValueError if ``folder`` was made from others. Writes nothing."""
     shapes = {_stack_shape(path) for path in stacks}
     if len(shapes) != 1 or len(next(iter(shapes))) != 3:
         raise ValueError("all stacks must be Z x Y x X with the same shape")
@@ -195,14 +211,21 @@ def open_comparison(folder: Path, stacks: list[Path], variants: list[Variant], m
             raise ValueError(
                 f"{folder.name} was made from other stacks, another order or another --min-size; "
                 "use --name for a new comparison")
-        variants = list(dict.fromkeys([*existing.variants, *variants]))
+    return plan
+
+
+def open_comparison(folder: Path, stacks: list[Path], variants: list[Variant], min_size: int) -> Comparison:
+    """Create the folder, or continue in it if it was made from the same stacks and settings."""
+    plan = plan_comparison(folder, stacks, min_size)
+    if folder.exists():
+        variants = list(dict.fromkeys([*Comparison(folder).variants, *variants]))
     else:
         folder.mkdir(parents=True)
     _write_json(folder / PLAN_FILE, plan | {"variants": [asdict(variant) for variant in variants]})
     comparison = Comparison(folder)
-    for session, (source, digest) in enumerate(zip(stacks, hashes), start=1):
+    for session, source in enumerate(stacks, start=1):
         target = comparison.red_path(session)
-        if target.is_file() and _sha256(target) == digest:
+        if target.is_file() and _sha256(target) == _sha256(source):
             continue
         target.parent.mkdir(exist_ok=True)
         temporary = target.with_name("red.tif.tmp")
@@ -225,6 +248,40 @@ def _require_gpu() -> None:
 
     if not torch.cuda.is_available():
         raise SystemExit("PyTorch found no NVIDIA GPU; this comparison needs one.")
+
+
+def _environment() -> dict[str, str]:
+    """What a run's time and masks depend on, besides its own settings."""
+    import torch
+    from cellpose.version import version as cellpose_version
+
+    return {"gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else "none",
+            "cellpose": cellpose_version, "torch": torch.__version__}
+
+
+def _weights_sha256(model: str) -> str | None:
+    from cellpose import models
+
+    path = Path(models.MODEL_DIR) / model
+    return _sha256(path) if path.is_file() else None
+
+
+def _refuse_mixed_runs(finished: dict[tuple[Variant, int], dict], name: str) -> None:
+    """Stop if new runs would be compared with runs of another environment or model file."""
+    if not finished:
+        return
+    advice = "Their times and masks should not be mixed; use --name for a new comparison."
+    now = _environment()
+    for key, label in (("cellpose", "Cellpose"), ("torch", "PyTorch"), ("gpu", "GPU")):
+        others = sorted({result[key] for result in finished.values()} - {now[key]})
+        if others:
+            raise SystemExit(f"{name} has finished runs made with {label} {', '.join(others)}, "
+                             f"but this environment has {now[key]}. {advice}")
+    for model in dict.fromkeys(variant.model for variant, _ in finished):
+        known = {result.get("weights_sha256") for (variant, _), result in finished.items() if variant.model == model}
+        weights = _weights_sha256(model)
+        if weights and known - {None, weights}:
+            raise SystemExit(f"{name} has finished runs made with another {model} model file. {advice}")
 
 
 def _load_model(name: str) -> Any:
@@ -341,7 +398,7 @@ def _save_run(comparison: Comparison, variant: Variant, session: int, masks: np.
         "cells": len(sizes),
         "foreground_share": float(sizes.sum() / masks.size),
         "median_volume_voxels": float(np.median(sizes)) if len(sizes) else None,
-        "mask_sha256": _sha256(mask_path), "mask_bytes": mask_path.stat().st_size,
+        "mask_sha256": _sha256(mask_path),
     })
     (folder / "failure.json").unlink(missing_ok=True)
 
@@ -463,22 +520,18 @@ def _update_segment_report(comparison: Comparison) -> Path:
 
 def _run_pending(comparison: Comparison, batch_at_256: int) -> None:
     """Run what is missing. One failed run or model does not stop the others."""
-    import torch
     from cellpose import core
     from cellpose.io import imread_3D
-    from cellpose.version import version as cellpose_version
 
     pending = [(variant, session) for variant in comparison.variants for session in comparison.sessions
                if comparison.result(variant, session) is None]
-    setup = {
-        "gpu": torch.cuda.get_device_name() if torch.cuda.is_available() else "none",
-        "cellpose": cellpose_version, "torch": torch.__version__, "code_version": _code_version(),
-    }
+    setup = _environment() | {"code_version": _code_version()}
     number = 0
     for name in dict.fromkeys(variant.model for variant, _ in pending):
-        model, load_error, warm_tile = None, None, None
+        model, load_error, warm_tile, weights = None, None, None, None
         try:
             model = _load_model(name)
+            weights = _weights_sha256(name)
         except Exception as error:
             load_error = error
         for variant, session in [item for item in pending if item[0].model == name]:
@@ -495,7 +548,8 @@ def _run_pending(comparison: Comparison, batch_at_256: int) -> None:
                     warm_tile = variant.tile
                 masks, measured = _segment_stack(
                     model, image, variant.tile, batch_size, comparison.plan["min_size"])
-                _save_run(comparison, variant, session, masks, measured | setup | {"batch_size": batch_size})
+                _save_run(comparison, variant, session, masks, measured | setup | {
+                    "batch_size": batch_size, "weights_sha256": weights})
                 print(f"  {measured['seconds']['total']:.1f} s", flush=True)
             except Exception as error:
                 _record_failure(comparison, variant, session, error)
@@ -512,22 +566,33 @@ def run_segment(args: argparse.Namespace) -> int:
     if len(args.red_tifs) > 3:
         raise SystemExit("give one to three stacks")
     folder = OUTPUTS / args.name
-    variants = list(dict.fromkeys([REFERENCE_VARIANT, *args.variants]))
-    if folder.exists():
-        try:
-            variants = list(dict.fromkeys([*Comparison(folder).variants, *variants]))
-        except ValueError as error:
-            raise SystemExit(str(error)) from None
-
+    try:
+        plan_comparison(folder, args.red_tifs, args.min_size)
+        existing = Comparison(folder) if folder.exists() else None
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    variants = list(dict.fromkeys([*(existing.variants if existing else []), REFERENCE_VARIANT, *args.variants]))
     sessions = range(1, len(args.red_tifs) + 1)
-    existing = Comparison(folder) if folder.exists() else None
-    pending = [(variant, session) for variant in variants for session in sessions
-               if existing is None or existing.result(variant, session) is None]
-    total = len(variants) * len(sessions)
-    print(f"Planned: {len(variants)} variants x {len(sessions)} stacks = {total} runs; "
-          f"{total - len(pending)} already finished, {len(pending)} to do.")
+    runs = [(variant, session) for variant in variants for session in sessions]
+    finished = {run: result for run in runs if existing and (result := existing.result(*run))}
+    pending = [run for run in runs if run not in finished]
+    _refuse_mixed_runs(finished, folder.name)
+
+    print(f"Planned: {len(variants)} variants x {len(sessions)} stacks = {len(runs)} runs; "
+          f"{len(finished)} already finished, {len(pending)} to do.")
+    other_batch_size = False
     for variant in variants:
-        print(f"  {variant.label}: tile {variant.tile}, batch size {variant.batch_size(args.batch_size)}")
+        batch_size = variant.batch_size(args.batch_size)
+        used = sorted({result["batch_size"] for (ran, _), result in finished.items() if ran == variant} - {batch_size})
+        other_batch_size |= bool(used)
+        print(f"  {variant.label}: tile {variant.tile}, batch size {batch_size}"
+              + (f" (finished runs used {', '.join(map(str, used))} and are kept)" if used else ""))
+    if other_batch_size:
+        print("To time those runs with the new batch size, use --name for a new comparison.")
+    for variant, session in pending:
+        if existing and existing.lost_its_mask(variant, session):
+            print(f"The mask of {variant.label}, session {session} was changed or removed after it was made. "
+                  "It will be segmented again.")
     print("For scale: one cpsam_v2 run of a 41 x 768 x 1536 stack took about 5.5 minutes on an RTX 3080 Ti. "
           "Times of the other models are not known.")
 
@@ -695,6 +760,11 @@ def run_match(args: argparse.Namespace) -> int:
         raise SystemExit(str(error)) from None
     if len(comparison.sessions) < 2:
         raise SystemExit("matching needs at least two sessions")
+    for session, planned in enumerate(comparison.plan["sessions"], start=1):
+        red = comparison.red_path(session)
+        if not red.is_file() or _sha256(red) != planned["red_sha256"]:
+            raise SystemExit(f"session_{session}/red.tif is missing or was changed. "
+                             "Run the segment step again with the original stacks to restore it.")
     for folder in (ROOT / "core", ROOT / "matching"):
         if str(folder) not in sys.path:
             sys.path.insert(0, str(folder))
@@ -710,6 +780,9 @@ def run_match(args: argparse.Namespace) -> int:
         missing = [session for session in comparison.sessions if comparison.result(variant, session) is None]
         if missing:
             skipped[variant] = f"no finished mask for session {', '.join(map(str, missing))}"
+            changed = [session for session in missing if comparison.lost_its_mask(variant, session)]
+            if changed:
+                skipped[variant] += f" (changed or removed after it was made: {', '.join(map(str, changed))})"
             continue
         print(f"Matching {variant.label}", flush=True)
         try:

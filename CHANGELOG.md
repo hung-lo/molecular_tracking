@@ -10,7 +10,7 @@
 - Added elapsed-day downstream analysis support.
 - Added canonical empty schemas for matcher outputs.
 - Added a cell-by-cell comparison of two label masks (`segmentation/mask_comparison.py`).
-- Added `tools/compare_cellpose_models.py` to compare Cellpose models by time, GPU memory, masks and matching between sessions.
+- Added `tools/compare_cellpose_models.py` to compare Cellpose models by time, GPU memory, masks and matching between sessions. It reuses a finished run only while its mask is unchanged, and does not mix runs of different Cellpose, PyTorch, GPU or model files.
 - The current Cellpose notebooks pass `batch_size=32` for 3D segmentation.
 - Added documentation for the daywise and graph workflows.
 - Added additive Fucci color-state postprocessing with Dead-derived modal residual scaling, trajectories, PCA, and state-entry events.

@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 import tifffile
 
-from cellpose_fakes import SHAPE, FakeNet, cell_centers, fake_model, red_stack
+from cellpose_fakes import SHAPE, FakeNet, cell_centers, empty_labels, fake_model, red_stack
 from tools import compare_cellpose_models as tool
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,13 +74,16 @@ def stacks(tmp_path: Path) -> list[Path]:
 
 @pytest.fixture
 def fake_cellpose(cellpose_core, tmp_path, monkeypatch):
-    """Use fake models and a temporary outputs folder; returns the models that were loaded."""
+    """Use fake models and temporary folders for models and outputs; returns the models that were loaded."""
+    from cellpose import models
+
     loaded = []
 
     def load(name):
         loaded.append(fake_model(name))
         return loaded[-1]
 
+    monkeypatch.setattr(models, "MODEL_DIR", tmp_path / "models")  # not the ones on this computer
     monkeypatch.setattr(tool, "OUTPUTS", tmp_path / "outputs")
     monkeypatch.setattr(tool, "_load_model", load)
     monkeypatch.setattr(tool, "_require_gpu", lambda: None)
@@ -190,21 +193,62 @@ def test_failed_variant_keeps_the_others_and_is_retried(stacks, fake_cellpose, t
     assert "4 of 4 runs finished" in report and "Failed" not in report
 
 
-def test_damaged_mask_is_segmented_again(stacks, fake_cellpose, tmp_path, capsys) -> None:
-    assert _segment(stacks[:1], "--variants", "cpsam_v2") == 0
-    mask = tmp_path / "outputs" / tool.DEFAULT_NAME / "session_1" / "cpsam_v2" / "mask.tif"
-    mask.write_bytes(mask.read_bytes()[:-100])
+@pytest.mark.parametrize("change", [lambda path: path.write_bytes(path.read_bytes()[:-100]), empty_labels, Path.unlink])
+def test_changed_mask_is_segmented_again(stacks, fake_cellpose, tmp_path, capsys, change) -> None:
+    variants = ["--variants", "cpdino-vitb:256"]
+    assert _segment(stacks[:1], *variants) == 0
+    folder = tmp_path / "outputs" / tool.DEFAULT_NAME
+    mask, report = folder / "session_1" / "cpdino-vitb_256" / "mask.tif", folder / "segment_report.md"
+    labels, before = tifffile.imread(mask), report.read_text()
+    change(mask)
     capsys.readouterr()
+    assert _segment(stacks[:1], *variants) == 0
+    printed = capsys.readouterr().out
+    assert "1 already finished, 1 to do" in printed
+    assert "The mask of cpdino-vitb, 256 px, session 1 was changed or removed" in printed
+    np.testing.assert_array_equal(tifffile.imread(mask), labels)
+    assert report.read_text().split("## Cells")[1] == before.split("## Cells")[1]
+
+
+def test_finished_runs_with_another_batch_size_are_named(stacks, fake_cellpose, capsys) -> None:
     assert _segment(stacks[:1], "--variants", "cpsam_v2") == 0
-    assert "0 already finished, 1 to do" in capsys.readouterr().out
-    assert tifffile.imread(mask).shape == SHAPE
+    assert "are kept" not in capsys.readouterr().out
+    assert _segment(stacks[:1], "--variants", "cpdino-vitb:256", "--batch-size", "2") == 0
+    printed = capsys.readouterr().out
+    assert "cpsam_v2: tile 256, batch size 2 (finished runs used 4 and are kept)" in printed
+    assert "cpdino-vitb, 256 px: tile 256, batch size 2\n" in printed
+    assert "use --name for a new comparison" in printed
+    assert "| cpsam_v2 | 1 | 4 |" in printed and "| cpdino-vitb, 256 px | 1 | 2 |" in printed
+
+
+@pytest.mark.parametrize("options", [[], ["--plan-only"]])
+def test_runs_of_another_environment_or_model_file_are_not_mixed(
+    stacks, fake_cellpose, tmp_path, monkeypatch, options
+) -> None:
+    weights = tmp_path / "models" / "cpsam_v2"
+    weights.parent.mkdir()
+    weights.write_bytes(b"first")
+    assert _segment(stacks[:1], "--variants", "cpsam_v2") == 0
+    folder = tmp_path / "outputs" / tool.DEFAULT_NAME
+    before = {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+    environment = tool._environment()
+    for key in environment:
+        monkeypatch.setattr(tool, "_environment", lambda key=key: environment | {key: "other"})
+        with pytest.raises(SystemExit, match="this environment has other.*use --name"):
+            _segment(stacks[:1], *options)
+    monkeypatch.setattr(tool, "_environment", lambda: environment)
+    weights.write_bytes(b"again")
+    with pytest.raises(SystemExit, match="another cpsam_v2 model file.*use --name"):
+        _segment(stacks[:1], *options)
+    assert {path: path.read_bytes() for path in folder.rglob("*") if path.is_file()} == before
 
 
 def test_missing_dinov3_stops_before_anything_runs(stacks, fake_cellpose, tmp_path, monkeypatch) -> None:
     monkeypatch.undo()
     monkeypatch.setattr(tool, "OUTPUTS", tmp_path / "outputs")
     monkeypatch.setattr(tool, "_load_model", lambda name: pytest.fail("must stop before loading a model"))
-    monkeypatch.setitem(sys.modules, "dinov3", None)
+    # The exact module, because blocking only its parent does nothing once it has been imported.
+    monkeypatch.setitem(sys.modules, "dinov3.hub.backbones", None)
     with pytest.raises(SystemExit) as stopped:
         _segment(stacks)
     assert tool.DINO_INSTALL in str(stopped.value) and "Nothing was segmented" in str(stopped.value)
@@ -220,8 +264,9 @@ def test_plan_only_writes_nothing(stacks, fake_cellpose, tmp_path, capsys) -> No
 def test_folder_of_another_comparison_is_refused(stacks, fake_cellpose, tmp_path) -> None:
     assert _segment(stacks[:1], "--variants", "cpsam_v2") == 0
     for paths, options in (([stacks[1]], []), (stacks, []), (stacks[:1], ["--min-size", "30"])):
-        with pytest.raises(SystemExit, match="use --name"):
-            _segment(paths, "--variants", "cpsam_v2", *options)
+        for extra in ([], ["--plan-only"]):
+            with pytest.raises(SystemExit, match="use --name"):
+                _segment(paths, "--variants", "cpsam_v2", *options, *extra)
     foreign = tmp_path / "outputs" / "foreign"
     foreign.mkdir()
     (foreign / "mask.tif").write_text("keep")

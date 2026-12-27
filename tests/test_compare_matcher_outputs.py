@@ -58,3 +58,21 @@ def test_compare_matcher_outputs_rejects_scientific_difference(tmp_path: Path) -
     pd.DataFrame({"value": [2]}).to_csv(candidate / "tracks_graph.csv", index=False)
     report = compare_matcher_outputs(reference, candidate)
     assert report["scientific_output_equivalence"] == "FAIL"
+
+
+def test_generated_manifest_location_is_run_specific_but_hash_must_match(tmp_path: Path) -> None:
+    reference, candidate = (tmp_path / name / "matching" for name in ("old", "new"))
+    for directory in (reference, candidate):
+        directory.parent.mkdir()
+        _write_output(directory, workers=2)
+        path = directory / "run_log.json"
+        log = json.loads(path.read_text())
+        log["output_dir"] = str(directory)
+        log["manifest_path"] = str(directory.parent / "selected_session_manifest.csv")
+        log["manifest_sha256"] = "a" * 64
+        path.write_text(json.dumps(log))
+    assert compare_matcher_outputs(reference, candidate)["scientific_output_equivalence"] == "PASS"
+
+    log["manifest_sha256"] = "b" * 64
+    path.write_text(json.dumps(log))
+    assert compare_matcher_outputs(reference, candidate)["scientific_output_equivalence"] == "FAIL"

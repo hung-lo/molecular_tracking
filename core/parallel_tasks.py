@@ -9,6 +9,7 @@ import multiprocessing
 import os
 import pickle
 import sys
+import threading
 import traceback
 from typing import Any
 
@@ -19,6 +20,19 @@ def _start_worker() -> None:
     os.environ["MPLBACKEND"] = "Agg"
     if "matplotlib" in sys.modules:
         sys.modules["matplotlib"].use("Agg")
+
+
+def _stop_with(parent) -> None:
+    parent.join()
+    os._exit(1)
+
+
+def _start_pool_worker() -> None:
+    """Also end with the parent process: after a crash there, a worker would wait forever."""
+
+    _start_worker()
+    threading.Thread(
+        target=_stop_with, args=(multiprocessing.parent_process(),), daemon=True).start()
 
 
 def run_tasks(function: Callable[[Any], Any], tasks: Iterable[Any], workers: int = 1) -> list[Any]:
@@ -32,7 +46,7 @@ def run_tasks(function: Callable[[Any], Any], tasks: Iterable[Any], workers: int
     workers = min(int(workers), len(tasks))
     if workers <= 1:
         return [function(task) for task in tasks]
-    with ProcessPoolExecutor(max_workers=workers, initializer=_start_worker) as executor:
+    with ProcessPoolExecutor(max_workers=workers, initializer=_start_pool_worker) as executor:
         return list(executor.map(function, tasks))
 
 

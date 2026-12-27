@@ -87,6 +87,16 @@ def _load_run_log(path: Path) -> Any:
     """Read a run log without the parts that only say when, where and how fast it ran."""
 
     payload = json.loads(path.read_text(encoding="utf-8"))
+    # Master runs generate their own copy alongside matching/. The recorded
+    # manifest digest stays in the comparison, even if the run directory moved.
+    written_to = Path(payload.get("output_dir") or path.parent)
+    generated = written_to.parent / "selected_session_manifest.csv"
+    if (
+        written_to.name == "matching"
+        and payload.get("manifest_sha256")
+        and payload.get("manifest_path") == str(generated)
+    ):
+        payload["manifest_path"] = "<run>/selected_session_manifest.csv"
     # A folder that was moved or copied still names the place where it was written.
     folders = {str(path.parent), str(payload.get("output_dir") or path.parent)}
     return _normalize_json(payload, tuple(sorted(folders, key=len, reverse=True)))

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import signal
 import time
 
 import pandas as pd
@@ -32,18 +33,31 @@ def test_run_tasks_reports_worker_errors() -> None:
         run_tasks(_describe, [1, -1], workers=2)
 
 
-def _stop_abruptly(workers: int) -> None:
+def _stop_abruptly(workers: int, folder: Path) -> None:
     if workers:
-        run_tasks(_leave_worker_running, [0, 1], workers=workers)
+        run_tasks(_outlive_parent, [(index, folder) for index in range(workers)], workers=workers)
     os._exit(3)
 
 
-def _leave_worker_running(index: int) -> None:
-    """Stop the parent process while this worker, which shares its files, lives on."""
+def _outlive_parent(task: tuple[int, Path]) -> None:
+    """Stop the parent process once every worker, which shares its files, is running."""
 
+    index, folder = task
+    (folder / str(os.getpid())).touch()
     if index == 0:
-        os.kill(os.getppid(), 9)
-    time.sleep(3)
+        while len(list(folder.iterdir())) < 2:
+            time.sleep(0.05)
+        os.kill(os.getppid(), signal.SIGKILL)
+    else:
+        time.sleep(1)
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 
 def test_background_task_returns_values_and_raises_errors() -> None:
@@ -57,9 +71,20 @@ def test_background_task_returns_values_and_raises_errors() -> None:
 
 
 @pytest.mark.parametrize("workers", [0, 2])
-def test_background_task_reports_a_process_that_was_stopped(workers: int) -> None:
+def test_background_task_reports_a_process_that_was_stopped(workers: int, tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="stopped before it finished"):
-        BackgroundTask(_stop_abruptly, workers).result()
+        BackgroundTask(_stop_abruptly, workers, tmp_path).result()
+
+    # Its workers must not stay behind, waiting for tasks that never come.
+    left = [int(path.name) for path in tmp_path.iterdir()]
+    assert len(left) == workers
+    deadline = time.monotonic() + 15
+    while left and time.monotonic() < deadline:
+        time.sleep(0.1)
+        left = [pid for pid in left if _is_running(pid)]
+    for pid in left:
+        os.kill(pid, signal.SIGKILL)
+    assert not left
 
 
 def test_ranked_views_do_not_depend_on_worker_count(tmp_path: Path) -> None:

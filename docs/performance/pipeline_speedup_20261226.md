@@ -112,10 +112,21 @@ JSON, not pickles. Cached pairs take about 12 to 18 MB each here, and old entrie
 Peak memory was 6.4 GB for the baseline run and 4.2 GB for a run that reused every pair and overlapped
 its later stages.
 
-This round has not been run on real data yet.
+**Real data.** The same ten-session run on the workstation, again with 8 workers, took 175 s with the
+baseline code:
+
+| Run | Pairs calculated | Total |
+|---|---:|---:|
+| First run | 17 | 119 |
+| One session added to a nine-session run | 2 | 96 |
+| Same sessions again | 0 | 83 |
+
+All result tables, transforms and figures matched the baseline, apart from output paths and elapsed
+times. A damaged entry and a changed input file were also tested: the affected pairs were calculated
+again, with the same results.
 
 ## Limits
 
-- Except for the real-data run, all measurements use synthetic data on an Apple M5 laptop with local
+- Except for the real-data runs, all measurements use synthetic data on an Apple M5 laptop with local
   storage. Times on another computer, and with slower disks, will differ.
 - Plan for about 1 GB of memory per worker process at 41 × 768 × 1536 voxels, plus 1.3 GB for the main process.

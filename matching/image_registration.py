@@ -25,7 +25,7 @@ from registration_kernels import optical_flow_tvl1, warp_labels
 REGISTRATION_MODES = ("legacy", "image_affine", "image_affine_local")
 DEFAULT_REGISTRATION_MODE = "image_affine_local"
 DEFAULT_LOCAL_SMOOTHING_UM = 15.0
-IMAGE_REGISTRATION_ALGORITHM_VERSION = "image_registration_v2"
+IMAGE_REGISTRATION_ALGORITHM_VERSION = "image_registration_v4"
 
 
 @dataclass
@@ -276,10 +276,15 @@ def match_transformed_masks(mask_a, mask_b, features_a, features_b, transform, s
     return candidates, matches, float(error.max(initial=0))
 
 
+def strong_matches(matches):
+    """Matches whose masks overlap tightly after alignment."""
+    return matches[(matches.dice >= .65) & (matches.distance_um <= 3)
+                   & (matches.area_ratio >= .55) & (matches.ambiguity <= .7)]
+
+
 def identity_conflicts(baseline, candidate):
     """Return changed old strong assignments with old/new evidence side by side."""
-    anchors = baseline[(baseline.dice >= .65) & (baseline.distance_um <= 3)
-                       & (baseline.area_ratio >= .55) & (baseline.ambiguity <= .7)]
+    anchors = strong_matches(baseline)
     by_a = {int(row.label_a): row for row in candidate.itertuples(index=False)}
     by_b = {int(row.label_b): row for row in candidate.itertuples(index=False)}
     rows = []
@@ -317,14 +322,14 @@ def correspondence_changes(baseline, candidate):
     # Strong existing matches are evidence, not ground truth. Audit conflicts;
     # never silently lock/union old and new assignments to inflate retention.
     conflicts = identity_conflicts(baseline, candidate)
-    n_anchors = int(len(baseline[(baseline.dice >= .65) & (baseline.distance_um <= 3)
-                                  & (baseline.area_ratio >= .55) & (baseline.ambiguity <= .7)]))
+    n_anchors = len(strong_matches(baseline))
     reassigned = int((conflicts.change_type == "reassigned").sum()) if not conflicts.empty else 0
     lost = int((conflicts.change_type == "lost").sum()) if not conflicts.empty else 0
     retained = n_anchors - reassigned - lost
     return {"retained":len(original & new), "added":len(new-original), "lost":len(original-new),
             "n_anchors":n_anchors, "anchors_retained":retained,
             "anchor_conflicts":reassigned, "strong_existing_count":n_anchors,
+            "strong_candidate_count":len(strong_matches(candidate)),
             "strong_retained_count":retained, "strong_reassigned_count":reassigned,
             "strong_lost_count":lost, "strong_retention_pct":100*retained/max(n_anchors, 1),
             "strong_reassignment_pct":100*reassigned/max(n_anchors, 1)}
@@ -378,9 +383,23 @@ def classify_identity_conflicts(conflicts, bridge=None, direct=None, *, pair_rol
     return result
 
 
+def _aligns_masks_clearly_better(row):
+    """Whether far more masks overlap tightly than under the baseline alignment.
+
+    The registration is fitted to the red images only, so mask overlap is independent
+    evidence. The second condition keeps a few chance overlaps from deciding.
+    """
+    before, after = row["n_anchors"], row.get("strong_candidate_count", 0)
+    return after >= 1.25*before and after-before >= 3*np.sqrt(after+before)
+
+
 def identity_guard_reasons(row, conflicts):
-    """Conservatively reject widespread or independently contradicted changes."""
-    if not row.get("n_anchors", 0):
+    """Conservatively reject widespread or independently contradicted changes.
+
+    The baseline's strong matches are only a fair reference while its alignment is
+    about as good. A clearly worse baseline has wrong strong matches of its own.
+    """
+    if not row.get("n_anchors", 0) or _aligns_masks_clearly_better(row):
         return []
     changed = int(row.get("strong_reassigned_count", 0)) + int(row.get("strong_lost_count", 0))
     reasons = []

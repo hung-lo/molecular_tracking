@@ -426,7 +426,9 @@ def _match_pair_task(task):
                             bundle["conflicts"]["image_affine"] = identity_conflicts(
                                 legacy.balanced_matches,affine_result.balanced_matches)
                             if registration_mode == "image_affine_local":
-                                if affine_reasons:
+                                # Losing a few matches does not rule out the finer alignment,
+                                # which must pass the same checks on its own.
+                                if set(affine_reasons) - {"match_count_decreased"}:
                                     bundle["qc"]["image_affine_local"] = _registration_failure_qc(
                                         "image_affine_local", "local_unavailable_affine_qc_failed")
                                     bundle["conflicts"]["image_affine_local"] = pd.DataFrame()
@@ -573,6 +575,7 @@ def _select_registration_results(bundles, ordered_sessions, registration_mode, s
             "round_trip_error_max_um":selected_qc.get("inverse_error_max_um",0.),
             "direct_matches":len(result.balanced_matches),
             "strong_existing_count":selected_qc.get("strong_existing_count",0),
+            "strong_candidate_count":selected_qc.get("strong_candidate_count",0),
             "strong_retained_count":selected_qc.get("strong_retained_count",0),
             "strong_reassigned_count":selected_qc.get("strong_reassigned_count",0),
             "strong_lost_count":selected_qc.get("strong_lost_count",0),

@@ -147,7 +147,17 @@ def test_pair_workers_preserve_exact_scientific_outputs(tmp_path: Path) -> None:
     assert len(run_log["runtime_profile"]["pair_timings_seconds"]) == 3
 
 
-def test_image_registration_mode_exports_qc_and_preserves_native_inputs(tmp_path: Path, monkeypatch) -> None:
+def _image_quality(**changes) -> dict[str, float]:
+    return {
+        "heldout_ncc": 1.0, "sample_overlap": 1.0, "affine_det": 1.0,
+        "affine_singular_min": 1.0, "affine_singular_max": 1.0,
+        "jacobian_min": 1.0, "jacobian_p01": 1.0, "jacobian_p99": 1.0,
+        "displacement_p50_um": 0.0, "displacement_p95_um": 0.0, "displacement_p99_um": 0.0,
+        **changes,
+    }
+
+
+def _build_image_dataset(tmp_path: Path) -> Path:
     shape = (9, 36, 36)
     mask = np.zeros(shape, dtype=np.uint16)
     mask[1:3, 4:7, 4:7] = 1
@@ -171,6 +181,11 @@ def test_image_registration_mode_exports_qc_and_preserves_native_inputs(tmp_path
         })
     manifest_path = tmp_path / "image_manifest.csv"
     pd.DataFrame(manifest_rows).to_csv(manifest_path, index=False)
+    return manifest_path
+
+
+def test_image_registration_mode_exports_qc_and_preserves_native_inputs(tmp_path: Path, monkeypatch) -> None:
+    manifest_path = _build_image_dataset(tmp_path)
     before_mask = {path.name: path.read_bytes() for path in tmp_path.glob("*_mask.tif")}
     before_red = {path.name: path.read_bytes() for path in tmp_path.glob("*_red.tif")}
 
@@ -182,19 +197,7 @@ def test_image_registration_mode_exports_qc_and_preserves_native_inputs(tmp_path
         return ImageTransform(affine.matrix, affine.offset, method="image_affine_local")
 
     def fake_quality(_a, _b, transform, _step, _spacing):
-        return {
-                "heldout_ncc": 1.01 if transform.method == "image_affine_local" else 1.0,
-            "sample_overlap": 1.0,
-            "affine_det": 1.0,
-            "affine_singular_min": 1.0,
-            "affine_singular_max": 1.0,
-            "jacobian_min": 1.0,
-            "jacobian_p01": 1.0,
-            "jacobian_p99": 1.0,
-            "displacement_p50_um": 0.0,
-            "displacement_p95_um": 0.0,
-            "displacement_p99_um": 0.0,
-        }
+        return _image_quality(heldout_ncc=1.01 if transform.method == "image_affine_local" else 1.0)
 
     monkeypatch.setattr(runner, "fit_image_affine", fake_fit)
     monkeypatch.setattr(runner, "fit_smooth_field", fake_local)
@@ -268,6 +271,48 @@ def test_image_registration_mode_exports_qc_and_preserves_native_inputs(tmp_path
             resume=True,
             skip_qc=True,
         )
+
+
+@pytest.mark.parametrize(
+    ("affine_overlap", "local_shift", "selected", "local_skipped"),
+    [
+        (1.0, 0.0, "image_affine_local", False),
+        # The local field gets no credit for having been tried: it must keep the matches itself.
+        (1.0, 30.0, "legacy", False),
+        (0.5, 0.0, "legacy", True),
+    ],
+)
+def test_local_field_is_tried_when_affine_only_loses_matches(
+    tmp_path: Path, monkeypatch, affine_overlap: float, local_shift: float, selected: str, local_skipped: bool
+) -> None:
+    def fake_fit(_a, _b, _initial, _step):
+        return ImageTransform(np.eye(3), np.array([0.0, 0.0, 30.0]), method="image_affine"), {"optimizer_success": True}
+
+    def fake_local(_a, _b, affine, _step, _spacing, *, smoothing_um):
+        return ImageTransform(affine.matrix, np.array([0.0, 0.0, local_shift]), method="image_affine_local")
+
+    def fake_quality(_a, _b, transform, _step, _spacing):
+        return {
+            "image_affine": _image_quality(sample_overlap=affine_overlap),
+            "image_affine_local": _image_quality(heldout_ncc=1.01),
+        }.get(transform.method, _image_quality())
+
+    monkeypatch.setattr(runner, "fit_image_affine", fake_fit)
+    monkeypatch.setattr(runner, "fit_smooth_field", fake_local)
+    monkeypatch.setattr(runner, "image_quality", fake_quality)
+    output_dir = run_daywise_roi_matching(
+        manifest_path=_build_image_dataset(tmp_path),
+        output_dir=tmp_path / "out",
+        registration_mode="image_affine_local",
+        skip_qc=True,
+    )
+
+    qc = pd.read_csv(output_dir / "pairwise_registration_qc.csv", keep_default_na=False).iloc[0]
+    assert qc["selected_registration_stage"] == selected
+    reasons = qc["fallback_reason"].split(";")
+    assert ("local_unavailable_affine_qc_failed" in reasons) is local_skipped
+    assert ("match_count_decreased" in reasons) is (selected == "legacy")
+    assert qc["direct_matches"] == 3
 
 
 def test_cycle_evidence_falls_back_to_qc_valid_support_stage() -> None:

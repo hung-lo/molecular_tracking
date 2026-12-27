@@ -95,13 +95,22 @@ from identity auditing. Old strong matches are not ground truth: a changed old
 assignment is recorded, not forcibly restored. The guard rejects widespread
 identity disruption; it also rejects a sub-99% strong-match retention or a changed
 identity contradicted by an available independent cycle, unless the changed
-assignment is explicitly supported by that cycle. It selects the most refined
+assignment is explicitly supported by that cycle. These identity rules are skipped
+when the new alignment has clearly more strong matches than the old one: at least
+1.25 times as many, and more than chance explains (the difference is at least three
+times the square root of their sum). The registration is fitted to the red images only, so
+tighter mask overlap is independent evidence, and strong matches from a clearly worse
+alignment are partly wrong themselves. The guard selects the most refined
 eligible stage, falling back to the original matches if necessary. Production
 matching records the selected stage, fallback reason, red-image hashes, and an
 explicit image-registration algorithm version in its run log and resume fingerprint.
 Missing or unreadable red images and expected registration failures preserve the
 legacy mask match for that pair instead of aborting the complete run. Use
 `--registration-mode legacy` for the explicit mask-only escape hatch.
+
+The local field starts from the affine alignment, so production matching skips it when
+the affine step fails one of these checks. The exception is a lower match count: the
+local field is then still tried, and has to pass every check itself.
 
 These are engineering QC bounds, not validated biological accuracy thresholds.
 Correlation is measured on 30,000 fixed evaluation pixels distinct from the

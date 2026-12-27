@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 import affine_overlap_matcher as matcher
 from affine_overlap_matcher import (
@@ -66,6 +67,39 @@ def test_sparse_overlap_and_mutual_pairs_detects_identical_labels() -> None:
     assert overlap["dice"].tolist() == [1.0, 1.0]
     assert overlap["iou"].tolist() == [1.0, 1.0]
     assert mutual[["label_a", "label_b"]].to_dict(orient="records") == [{"label_a": 1, "label_b": 1}, {"label_a": 2, "label_b": 2}]
+
+
+def _evenly_filled_stack(seed: int, shape: tuple[int, int, int] = (24, 96, 96)) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    starts = [rng.integers(0, size - extent, 250) for size, extent in zip(shape, (2, 6, 6))]
+    mask = np.zeros(shape, dtype=np.uint16)
+    for label, (z, y, x) in enumerate(zip(*starts), start=1):
+        mask[z:z + 2, y:y + 6, x:x + 6] = label
+    return mask
+
+
+@pytest.mark.parametrize(("shift_z", "lost_deep_planes"), [(0, 0), (4, 0), (-4, 0), (0, 8), (3, 8)])
+def test_estimate_global_shift_recovers_depth_in_evenly_filled_stacks(shift_z, lost_deep_planes) -> None:
+    for seed in range(4):
+        fixed = _evenly_filled_stack(seed)
+        n_planes = len(fixed)
+        moving = np.zeros_like(fixed)
+        moving[max(-shift_z, 0):n_planes - max(shift_z, 0)] = fixed[max(shift_z, 0):n_planes + min(shift_z, 0)]
+        moving[n_planes - lost_deep_planes:] = 0
+
+        shift, summary = matcher.estimate_global_shift(fixed, moving, matcher.AffineOverlapParams())
+
+        assert shift[0] == shift_z
+        assert not summary["z_fallback"]
+
+
+def test_estimate_global_shift_keeps_depth_when_every_shift_fits_equally() -> None:
+    mask = np.zeros((8, 40, 40), dtype=np.uint16)
+    mask[:, 5:12, 5:12] = 1
+
+    shift, _ = matcher.estimate_global_shift(mask, mask, matcher.AffineOverlapParams())
+
+    assert shift[0] == 0
 
 
 def test_estimate_global_shift_uses_configured_occupancy_sigma(monkeypatch) -> None:

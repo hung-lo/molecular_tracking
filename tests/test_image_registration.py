@@ -46,7 +46,7 @@ def test_recomputed_overlap_and_original_gates_recover_known_translation():
 
 def test_guard_detects_identity_swap_even_when_match_count_increases():
     base=pd.DataFrame(dict(label_a=[1,2],label_b=[11,12],dice=[.9,.9],distance_um=[1.,1.],area_ratio=[1.,1.],ambiguity=[.1,.1]))
-    candidate=pd.DataFrame(dict(label_a=[1,2,3],label_b=[12,11,13]))
+    candidate=pd.DataFrame(dict(label_a=[1,2,3],label_b=[12,11,13],dice=[.9]*3,distance_um=[1.]*3,area_ratio=[1.]*3,ambiguity=[.1]*3))
     changes=correspondence_changes(base,candidate)
     baseline=dict(heldout_ncc=.8,sample_overlap=.99,n_matches=2)
     row=dict(heldout_ncc=.9,sample_overlap=.99,n_matches=3,affine_singular_min=1.,affine_singular_max=1.,
@@ -64,13 +64,29 @@ def test_guard_detects_identity_swap_even_when_match_count_increases():
 
 def test_cycle_supported_identity_change_is_audit_only():
     base=pd.DataFrame(dict(label_a=[1],label_b=[11],dice=[.9],distance_um=[1.],area_ratio=[1.],ambiguity=[.1]))
-    candidate=pd.DataFrame(dict(label_a=[1],label_b=[12]))
+    candidate=base.assign(label_b=12)
     bridge=pd.DataFrame(dict(label_a=[11,12],label_b=[101,102]))
     direct=pd.DataFrame(dict(label_a=[1],label_b=[102]))
     conflicts=classify_identity_conflicts(identity_conflicts(base,candidate),bridge,direct)
     assert conflicts.iloc[0].cycle_category == 'new_supported_by_cycle'
     row=correspondence_changes(base,candidate)
     assert identity_guard_reasons(row, conflicts)==[]
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "changed", "rejected"),
+    [
+        (200, 900, 60, False),   # the old alignment was much worse, so it is no reference
+        (800, 900, 60, True),    # both alignments are about as good
+        (900, 200, 700, True),   # the new alignment is worse
+        (4, 8, 2, True),         # too few matches to tell
+    ],
+)
+def test_old_strong_matches_only_count_when_their_alignment_was_good(before, after, changed, rejected):
+    row = dict(n_anchors=before, strong_candidate_count=after, strong_reassigned_count=changed,
+               strong_lost_count=0, strong_retention_pct=100*(before-changed)/before)
+    conflicts = pd.DataFrame(dict(cycle_category=["neither_cycle_consistent"]*changed))
+    assert bool(identity_guard_reasons(row, conflicts)) is rejected
 
 
 @pytest.mark.parametrize(

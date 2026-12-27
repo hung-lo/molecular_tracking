@@ -532,6 +532,7 @@ molecular_tracking/
 ├── matching/        affine/graph matching, matching QC, evaluator, stitcher
 ├── plotting/        quick plots and raw-space validation figures
 ├── postprocessing/  Fucci/ECLIPSE and downstream trajectory analyses
+├── segmentation/    cell-by-cell comparison of two label masks
 ├── metadata/        project metadata
 ├── validation/      validation utilities/workflows
 ├── tools/           project/catalog/manifest helper CLIs

@@ -46,7 +46,8 @@ python tools/compare_cellpose_models.py segment "path/to/red_1.tif" "path/to/red
   a smaller batch. The plan and the report show the batch size of each run. To time finished runs again,
   add `--name another_folder`.
 - **Other Cellpose, PyTorch, GPU or model file:** a folder with finished runs is refused. Add
-  `--name another_folder`.
+  `--name another_folder`. Runs from older versions of this tool do not record their model file, and the
+  plan says so.
 - **Another set of stacks:** add `--name another_folder`.
 - **Disk space:** about 100 MB per run and per stack at 41 x 768 x 1536, so about 1.8 GB for the default.
 

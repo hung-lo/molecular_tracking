@@ -668,7 +668,8 @@ def _chance_matches(comparison: Comparison, variant: Variant, output: Path, pair
 
     import pandas as pd
     from affine_overlap_matcher import VoxelSpacing, extract_roi_features
-    from image_registration import load_image_transform, match_transformed_masks, restricted_transform
+    from image_registration import (
+        load_image_transform, match_transformed_masks, resolve_transform_path, restricted_transform)
 
     spacing = VoxelSpacing()
     masks = {f"session_{session}": tifffile.imread(comparison.mask_path(variant, session)) for session in comparison.sessions}
@@ -676,8 +677,8 @@ def _chance_matches(comparison: Comparison, variant: Variant, output: Path, pair
     legacy = pd.read_csv(output / "pairwise_transforms.csv").set_index(["day_a", "day_b"])
     result = {}
     for pair in pairs.itertuples(index=False):
-        path = pair.transform_path
-        transform = (load_image_transform(path) if isinstance(path, str) and path
+        path = resolve_transform_path(pair.transform_path, output)
+        transform = (load_image_transform(path) if path is not None
                      else restricted_transform(legacy.loc[(pair.day_a, pair.day_b)]))
         counts = []
         for shift_um in ((0, CHANCE_SHIFT_UM, 0), (0, 0, CHANCE_SHIFT_UM)):

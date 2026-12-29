@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +24,7 @@ for _path in (_ROOT, _ROOT / "core", _ROOT / "matching", _ROOT / "plotting", _RO
         sys.path.insert(0, str(_path))
 
 from fucci_color_state import MODAL_BANDWIDTH_SCALE, fit_session_modal_fits, score_color_state_table
-from fucci_run_io import file_sha256, is_filesystem_root, resolve_fucci_master_run
+from fucci_run_io import file_sha256, is_filesystem_root, require_replaceable_output, resolve_fucci_master_run
 from plotting.fucci_color_state_plots import plot_color_z_distribution, plot_modal_fit_sd_zones
 
 
@@ -123,14 +126,28 @@ def _occupancy(scored: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     return pd.DataFrame(occupancy_rows), pd.DataFrame(qc_rows)
 
 
-def _prepare_output(path: Path, overwrite: bool) -> None:
-    if path.exists():
-        if not overwrite:
-            raise FileExistsError(f"Color-state output already exists: {path}; use --overwrite")
-        if not path.is_dir():
-            raise ValueError(f"Color-state output is not a directory: {path}")
-        shutil.rmtree(path)
-    path.mkdir(parents=True, exist_ok=False)
+@contextmanager
+def _staged_output(output: Path) -> Iterator[Path]:
+    """Yield a folder beside ``output`` that replaces it once everything is written.
+
+    An earlier output is only deleted after the new one is in place.
+    """
+
+    staging = output.with_name(f".{output.name}.partial-{os.getpid()}")
+    earlier = output.with_name(f".{output.name}.earlier-{os.getpid()}")
+    staging.mkdir(parents=True)
+    try:
+        yield staging
+        if output.exists():
+            output.rename(earlier)
+        staging.rename(output)
+    except BaseException:
+        if earlier.exists() and not output.exists():
+            earlier.rename(output)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if earlier.exists():
+        shutil.rmtree(earlier)
 
 
 def run_color_state(
@@ -145,6 +162,27 @@ def run_color_state(
 
     source = resolve_fucci_master_run(run_dir, require_matched=True)
     reference_path = Path(reference).expanduser().resolve()
+    output = Path(output_dir).expanduser().resolve() if output_dir else source.run_dir / "postprocess" / "fucci_color_state"
+    repo_root = Path(__file__).resolve().parent.parent
+    home = Path.home()
+    if is_filesystem_root(output) or output == home or home.is_relative_to(output):
+        raise ValueError(f"Refusing dangerous color-state output directory: {output}")
+    if output == repo_root or repo_root.is_relative_to(output):
+        raise ValueError(f"Refusing repository or ancestor as color-state output: {output}")
+    postprocess = source.run_dir / "postprocess"
+    if source.run_dir.is_relative_to(output) or output == postprocess or (
+        output.is_relative_to(source.run_dir) and not output.is_relative_to(postprocess)
+    ):
+        raise ValueError(
+            f"Color-state output {output} is protected: inside a master run, only a folder below "
+            f"{postprocess} can be used"
+        )
+    if reference_path.is_relative_to(output):
+        raise ValueError(f"Color-state output {output} is protected: it holds the reference")
+    if output.exists():
+        if not overwrite:
+            raise FileExistsError(f"Color-state output already exists: {output}; use --overwrite")
+        require_replaceable_output(output, "run_manifest.json", "postprocess_schema_version", POSTPROCESS_SCHEMA_VERSION)
     reference_json, reference_sd = _read_reference(reference_path)
     fit_settings = reference_json.get("fit", {})
     min_fit_rois = int(fit_settings.get("min_fit_rois", 50))
@@ -158,83 +196,83 @@ def run_color_state(
         native,
         min_fit_rois=min_fit_rois,
         modal_bandwidth_scale=bandwidth_scale,
+        allow_unestimable=True,
     )
+    unfit = session_fits.loc[session_fits["fit_status"].ne("valid")]
+    fit_warnings = [f"No color states for session {row.session_id}: {row.fit_reason}" for row in unfit.itertuples()]
+    for warning in fit_warnings:
+        print(warning, flush=True)
     native_scored = score_color_state_table(native, session_fits, reference_sd)
     scored = score_color_state_table(selected, session_fits, reference_sd)
     occupancy, native_qc = _occupancy(native_scored)
     matched_only_occupancy, matched_qc = _occupancy(scored)
-    output = Path(output_dir).expanduser().resolve() if output_dir else source.run_dir / "postprocess" / "fucci_color_state"
-    repo_root = Path(__file__).resolve().parent.parent
-    home = Path.home()
-    if is_filesystem_root(output) or output == home or home.is_relative_to(output):
-        raise ValueError(f"Refusing dangerous color-state output directory: {output}")
-    if output == repo_root or repo_root.is_relative_to(output):
-        raise ValueError(f"Refusing repository or ancestor as color-state output: {output}")
-    protected = (source.run_dir, source.extraction_dir, source.run_dir / "postprocess")
-    if any(output == path or path.is_relative_to(output) for path in protected):
-        raise ValueError("Color-state output cannot equal or contain a protected master-run ancestor")
-    _prepare_output(output, overwrite)
-    normalization = output / "normalization"
-    normalization.mkdir()
-    plots = output / "plots"
-    plots.mkdir()
-    session_fits.to_csv(normalization / "color_state_session_fits.csv", index=False)
-    native_scored.to_csv(normalization / "session_population_eclipse_state.csv", index=False)
-    scored.to_csv(normalization / "matched_roi_color_state_all_observed.csv", index=False)
-    occupancy.to_csv(normalization / "eclipse_state_occupancy_by_session.csv", index=False)
-    matched_only_occupancy.to_csv(normalization / "matched_only_eclipse_state_occupancy_by_session.csv", index=False)
-    native_qc.to_csv(normalization / "eclipse_state_qc_summary_by_session.csv", index=False)
-    matched_qc.to_csv(normalization / "matched_only_eclipse_state_qc_summary_by_session.csv", index=False)
-    first_fit = session_fits.iloc[0]
-    first_id = str(first_fit["session_id"])
-    first_native = native.loc[native["session_id"].astype(str).eq(first_id)]
-    plot_modal_fit_sd_zones(first_native, first_fit, reference_sd, plots / "green_red_modal_fit_sd_zones_example.png")
-    plot_color_z_distribution(native_scored, plots / "eclipse_z_distribution.png")
+    with _staged_output(output) as staging:
+        normalization = staging / "normalization"
+        normalization.mkdir()
+        plots = staging / "plots"
+        plots.mkdir()
+        session_fits.to_csv(normalization / "color_state_session_fits.csv", index=False)
+        native_scored.to_csv(normalization / "session_population_eclipse_state.csv", index=False)
+        scored.to_csv(normalization / "matched_roi_color_state_all_observed.csv", index=False)
+        occupancy.to_csv(normalization / "eclipse_state_occupancy_by_session.csv", index=False)
+        matched_only_occupancy.to_csv(normalization / "matched_only_eclipse_state_occupancy_by_session.csv", index=False)
+        native_qc.to_csv(normalization / "eclipse_state_qc_summary_by_session.csv", index=False)
+        matched_qc.to_csv(normalization / "matched_only_eclipse_state_qc_summary_by_session.csv", index=False)
+        first_fit = session_fits.loc[session_fits["fit_status"].eq("valid")].iloc[0]
+        first_id = str(first_fit["session_id"])
+        first_native = native.loc[native["session_id"].astype(str).eq(first_id)]
+        plot_modal_fit_sd_zones(first_native, first_fit, reference_sd, plots / "green_red_modal_fit_sd_zones_example.png")
+        plot_color_z_distribution(native_scored, plots / "eclipse_z_distribution.png")
 
-    input_hashes = {
-        "run_manifest.json": file_sha256(source.run_manifest_path),
-        "extraction/run_log.json": file_sha256(source.extraction_run_log_path),
-        f"extraction/{source.session_population_path.name}": file_sha256(source.session_population_path),
-        f"extraction/{source.matched_observations_path.name}": file_sha256(source.matched_observations_path),
-        f"extraction/{source.geometry_path.name}": file_sha256(source.geometry_path),
-        f"extraction/{source.track_summary_path.name}": file_sha256(source.track_summary_path),
-    }
-    log = {
-        "postprocess_schema_version": POSTPROCESS_SCHEMA_VERSION,
-        "created_utc": datetime.now(timezone.utc).isoformat(),
-        "git_commit": _git_commit(),
-        "python_version": sys.version,
-        "package_versions": _package_versions(),
-        "mouse_id": source.mouse_id,
-        "laser_nm": source.laser_nm,
-        "source_master_run_dir": str(source.run_dir),
-        "source_master_run_manifest_sha256": input_hashes["run_manifest.json"],
-        "source_extraction_run_log_sha256": input_hashes["extraction/run_log.json"],
-        "source_input_table_sha256": input_hashes,
-        "reference_json_path": str(reference_path),
-        "reference_json_sha256": file_sha256(reference_path),
-        "reference_schema_version": reference_json["schema_version"],
-        "reference_robust_sd_log2": reference_sd,
-        "fit": {"method": "linear_gaussian_kernel_modal", "min_fit_rois": min_fit_rois, "bandwidth_scale": bandwidth_scale, "predictor": "red", "response": "green", "optimizer": "Nelder-Mead"},
-        "state_thresholds_z": reference_json.get("state_thresholds_z"),
-        "policy": str(selected["match_policy"].iloc[0]) if len(selected) else policy,
-        "occupancy_basis": "all_valid_native_session_rois",
-        "output_paths": {"session_fits": str(normalization / "color_state_session_fits.csv"), "native_state": str(normalization / "session_population_eclipse_state.csv"), "matched_observations": str(normalization / "matched_roi_color_state_all_observed.csv"), "observations": str(normalization / "matched_roi_color_state_all_observed.csv"), "occupancy": str(normalization / "eclipse_state_occupancy_by_session.csv"), "matched_only_occupancy": str(normalization / "matched_only_eclipse_state_occupancy_by_session.csv")},
-        "row_counts": {"native": int(len(native)), "native_valid_scored_observations": int(native_scored["eclipse_state_qc_pass"].sum()), "matched_observations": int(len(scored)), "matched_valid_scored_observations": int(scored["eclipse_state_qc_pass"].sum()), "sessions": int(len(session_fits))},
-        "warnings": [],
-    }
-    (normalization / "run_log.json").write_text(json.dumps(log, indent=2, sort_keys=True), encoding="utf-8")
-    (output / "run_manifest.json").write_text(json.dumps(log, indent=2, sort_keys=True), encoding="utf-8")
-    summary = [
-        "# Fucci Color-State Postprocessing",
-        "",
-        f"- Source master run: `{source.run_dir}`",
-        f"- Policy: `{log['policy']}`",
-        f"- Dead reference robust SD: `{reference_sd:.8g}` log2 units",
-        f"- Valid native observations: `{int(native_scored['eclipse_state_qc_pass'].sum())} / {len(native_scored)}`",
-        "- Session backbones use all ratio-valid native ROIs; no target re-scaling was applied.",
-    ]
-    (output / "SUMMARY.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
+        input_hashes = {
+            "run_manifest.json": file_sha256(source.run_manifest_path),
+            "extraction/run_log.json": file_sha256(source.extraction_run_log_path),
+            f"extraction/{source.session_population_path.name}": file_sha256(source.session_population_path),
+            f"extraction/{source.matched_observations_path.name}": file_sha256(source.matched_observations_path),
+            f"extraction/{source.geometry_path.name}": file_sha256(source.geometry_path),
+            f"extraction/{source.track_summary_path.name}": file_sha256(source.track_summary_path),
+        }
+        log = {
+            "postprocess_schema_version": POSTPROCESS_SCHEMA_VERSION,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "git_commit": _git_commit(),
+            "python_version": sys.version,
+            "package_versions": _package_versions(),
+            "mouse_id": source.mouse_id,
+            "laser_nm": source.laser_nm,
+            "source_master_run_dir": str(source.run_dir),
+            "source_master_run_manifest_sha256": input_hashes["run_manifest.json"],
+            "source_extraction_run_log_sha256": input_hashes["extraction/run_log.json"],
+            "source_input_table_sha256": input_hashes,
+            "reference_json_path": str(reference_path),
+            "reference_json_sha256": file_sha256(reference_path),
+            "reference_schema_version": reference_json["schema_version"],
+            "reference_robust_sd_log2": reference_sd,
+            "fit": {"method": "linear_gaussian_kernel_modal", "min_fit_rois": min_fit_rois, "bandwidth_scale": bandwidth_scale, "predictor": "red", "response": "green", "optimizer": "Nelder-Mead"},
+            "state_thresholds_z": reference_json.get("state_thresholds_z"),
+            "policy": str(selected["match_policy"].iloc[0]) if len(selected) else policy,
+            "occupancy_basis": "all_valid_native_session_rois",
+            "output_paths": {"session_fits": str(output / "normalization" / "color_state_session_fits.csv"), "native_state": str(output / "normalization" / "session_population_eclipse_state.csv"), "matched_observations": str(output / "normalization" / "matched_roi_color_state_all_observed.csv"), "observations": str(output / "normalization" / "matched_roi_color_state_all_observed.csv"), "occupancy": str(output / "normalization" / "eclipse_state_occupancy_by_session.csv"), "matched_only_occupancy": str(output / "normalization" / "matched_only_eclipse_state_occupancy_by_session.csv")},
+            "output_table_sha256": {
+                f"normalization/{name}": file_sha256(normalization / name)
+                for name in ("color_state_session_fits.csv", "matched_roi_color_state_all_observed.csv")
+            },
+            "row_counts": {"native": int(len(native)), "native_valid_scored_observations": int(native_scored["eclipse_state_qc_pass"].sum()), "matched_observations": int(len(scored)), "matched_valid_scored_observations": int(scored["eclipse_state_qc_pass"].sum()), "sessions": int(len(session_fits))},
+            "warnings": fit_warnings,
+        }
+        (normalization / "run_log.json").write_text(json.dumps(log, indent=2, sort_keys=True), encoding="utf-8")
+        (staging / "run_manifest.json").write_text(json.dumps(log, indent=2, sort_keys=True), encoding="utf-8")
+        summary = [
+            "# Fucci Color-State Postprocessing",
+            "",
+            f"- Source master run: `{source.run_dir}`",
+            f"- Policy: `{log['policy']}`",
+            f"- Dead reference robust SD: `{reference_sd:.8g}` log2 units",
+            f"- Valid native observations: `{int(native_scored['eclipse_state_qc_pass'].sum())} / {len(native_scored)}`",
+            "- Session backbones use all ratio-valid native ROIs; no target re-scaling was applied.",
+            *(f"- {warning}" for warning in fit_warnings),
+        ]
+        (staging / "SUMMARY.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
     return log
 
 

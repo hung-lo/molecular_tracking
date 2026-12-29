@@ -100,7 +100,14 @@ when the new alignment has clearly more strong matches than the old one: at leas
 1.25 times as many, and more than chance explains (the difference is at least three
 times the square root of their sum). The registration is fitted to the red images only, so
 tighter mask overlap is independent evidence, and strong matches from a clearly worse
-alignment are partly wrong themselves. The guard selects the most refined
+alignment are partly wrong themselves. A pair accepted this way is not a proof of
+identity: `identity_warnings` in `pairwise_registration_qc.csv` names the rules it would
+have failed. `final_cycle_supports_old` and `final_cycle_supports_new` count the changed
+matches that only the old or only the new partner is consistent with, using the finally
+selected matches of both neighboring sessions (`final_cycle_triangles` says how many could
+be checked; pairs that skip a session are not). `identity_review_suggested` marks pairs with
+a warning or with support for an old partner. These columns do not change the selection.
+The guard selects the most refined
 eligible stage, falling back to the original matches if necessary. Production
 matching records the selected stage, fallback reason, red-image hashes, and an
 explicit image-registration algorithm version in its run log and resume fingerprint.

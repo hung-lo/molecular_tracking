@@ -14,6 +14,7 @@ from roi_log_ratio_analysis import (
 )
 
 
+FIT_POPULATION_NAME = "fit_clean_signal_valid_session_rois"
 FIT_POPULATION_RULE = (
     "signal-valid Green values, excluding only those with both modified_z > 10 and "
     "value > Q3 + 30*IQR; if MAD is zero the upper limit is used alone; if IQR is zero "
@@ -165,7 +166,7 @@ def fit_session_population(population: pd.DataFrame, records=None) -> pd.DataFra
     ]
     fits = fits.merge(pd.DataFrame(diagnostics, columns=diagnostic_columns), on="day", validate="one_to_one")
     fits = fits.merge(metadata, on="day", how="left", validate="one_to_one")
-    fits["normalization_population"] = "fit_clean_signal_valid_session_rois"
+    fits["normalization_population"] = FIT_POPULATION_NAME
     fits["fit_population_rule"] = FIT_POPULATION_RULE
     return fits
 

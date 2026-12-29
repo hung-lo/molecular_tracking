@@ -19,12 +19,19 @@ from importlib import metadata as importlib_metadata
 import json
 from pathlib import Path
 import subprocess
-from typing import Any, Iterable, Mapping
+import sys
+from typing import Any, Callable, Iterable, Mapping
 
 import numpy as np
 import pandas as pd
 from scipy import ndimage
 import tifffile
+
+_MATCHING_DIR = str(Path(__file__).resolve().parent.parent / "matching")
+if _MATCHING_DIR not in sys.path:
+    sys.path.append(_MATCHING_DIR)
+
+from image_registration import load_image_transform, resolve_transform_path
 
 
 DEFAULT_SPACING_ZYX = (5.0, 710.0 / 1024.0, 710.0 / 1024.0)
@@ -323,20 +330,45 @@ def _transform_matrix(row: Mapping[str, Any] | pd.Series, forward: bool) -> np.n
     return basis
 
 
+def _matrix_step(matrix: np.ndarray) -> Callable[[np.ndarray], np.ndarray]:
+    return lambda point: (matrix @ np.r_[point, 1.0])[:3]
+
+
+def _image_step(mapping: Callable[[np.ndarray], np.ndarray]) -> Callable[[np.ndarray], np.ndarray]:
+    return lambda point: mapping(point[None, :])[0]
+
+
 class TransformGraph:
     """Small deterministic transform graph; canonical files are read only."""
 
-    def __init__(self, transforms: pd.DataFrame):
-        self._edges: dict[str, list[tuple[str, np.ndarray, str]]] = {}
+    def __init__(self, transforms: pd.DataFrame, registration_qc: pd.DataFrame | None = None, match_dir: str | Path = "."):
+        """``registration_qc`` names the pairs whose full transform is saved in ``match_dir``.
+
+        The CSV transforms leave out the tilt and local deformation of image registration.
+        """
+
+        saved: dict[tuple[str, str], Path | None] = {}
+        for _, row in (pd.DataFrame() if registration_qc is None else registration_qc).iterrows():
+            if str(row.get("selected_registration_stage", "legacy")) != "legacy":
+                saved[(str(row["day_a"]), str(row["day_b"]))] = resolve_transform_path(row.get("transform_path"), match_dir)
+        self._edges: dict[str, list[tuple[str, Callable[[np.ndarray], np.ndarray], str]]] = {}
         for _, row in transforms.iterrows():
             a, b = str(row.get("day_a")), str(row.get("day_b"))
             if not a or not b or a == "nan" or b == "nan":
                 continue
-            try:
-                self._edges.setdefault(a, []).append((b, _transform_matrix(row, True), "direct"))
-                self._edges.setdefault(b, []).append((a, _transform_matrix(row, False), "direct"))
-            except (ValueError, np.linalg.LinAlgError):
-                continue
+            if (a, b) in saved:
+                path = saved[(a, b)]
+                if path is None or not path.is_file():
+                    raise ValueError(f"The saved image transform of {a} and {b} is missing: {path}")
+                image = load_image_transform(path)
+                forward, backward = _image_step(image.inverse), _image_step(image.apply)
+            else:
+                try:
+                    forward, backward = (_matrix_step(_transform_matrix(row, way)) for way in (True, False))
+                except (ValueError, np.linalg.LinAlgError):
+                    continue
+            self._edges.setdefault(a, []).append((b, forward, "direct"))
+            self._edges.setdefault(b, []).append((a, backward, "direct"))
         for key in self._edges:
             self._edges[key].sort(key=lambda item: item[0])
 
@@ -345,22 +377,20 @@ class TransformGraph:
         point = np.asarray(tuple(point_xyz), dtype=float)
         if source_session == target_session:
             return point, "direct", [source_session]
-        queue: list[tuple[str, np.ndarray, list[str], list[str]]] = [(source_session, np.eye(4), [source_session], [])]
+        queue: list[tuple[str, np.ndarray, list[str], list[str]]] = [(source_session, point, [source_session], [])]
         visited = {source_session}
         while queue:
-            current, composed, path, methods = queue.pop(0)
+            current, position, path, methods = queue.pop(0)
             for nxt, edge, method in self._edges.get(current, []):
                 if nxt in visited:
                     continue
-                new_composed = edge @ composed
+                new_position = edge(position)
                 new_path = path + [nxt]
                 new_methods = methods + [method]
                 if nxt == target_session:
-                    homogeneous = np.r_[point, 1.0]
-                    projected = (new_composed @ homogeneous)[:3]
-                    return projected, ("direct" if len(new_methods) == 1 else "composed"), new_path
+                    return new_position, ("direct" if len(new_methods) == 1 else "composed"), new_path
                 visited.add(nxt)
-                queue.append((nxt, new_composed, new_path, new_methods))
+                queue.append((nxt, new_position, new_path, new_methods))
         return None
 
 
@@ -1563,7 +1593,12 @@ def evaluate(
         backend_runtime = {"resolved_device": "unavailable", "error": str(exc)}
         preflight_error = str(exc)
     lookup = _feature_lookup(context)
-    graph = TransformGraph(context.transforms)
+    registration_qc_path = context.matching_dir / "pairwise_registration_qc.csv"
+    graph = TransformGraph(
+        context.transforms,
+        pd.read_csv(registration_qc_path) if registration_qc_path.is_file() else None,
+        context.matching_dir,
+    )
     endpoint_path = Path(endpoint_classification).expanduser().resolve() if endpoint_classification else next((candidate.resolve() for candidate in (context.run_dir / "endpoint_classification.csv", context.matching_dir / "endpoint_classification.csv") if candidate.is_file()), None)
     endpoint_artifact_available = bool(endpoint_path and endpoint_path.is_file())
     evaluator_row_count = 0

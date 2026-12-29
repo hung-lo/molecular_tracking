@@ -32,6 +32,7 @@ from image_registration import (
     classify_identity_conflicts,
     identity_conflicts,
     load_image_transform as _image_transform_from_path,
+    resolve_transform_path,
 )
 from daywise_roi_matcher_qc_plots import DaywiseQCPlotConfig, generate_matching_qc
 from match_policy_registry import DEFAULT_ANALYSIS_POLICIES, SUPPORTED_MATCH_POLICIES, resolve_requested_policies
@@ -159,6 +160,7 @@ def _pair_result_from_outputs(
     pair_balanced: pd.DataFrame,
     pair_summary: pd.Series,
     pair_transform: pd.Series,
+    match_dir: Path,
     registration_qc: pd.Series | None = None,
 ) -> PairMatchResult:
     candidates = pair_candidates.copy().reset_index(drop=True)
@@ -166,10 +168,10 @@ def _pair_result_from_outputs(
     balanced_matches = pair_balanced.copy().reset_index(drop=True)
     summary = pair_summary.to_dict()
     summary.update({"day_a": day_a, "day_b": day_b})
-    transform_path = "" if registration_qc is None else str(registration_qc.get("transform_path", ""))
+    transform_path = None if registration_qc is None else resolve_transform_path(registration_qc.get("transform_path"), match_dir)
     selected_stage = "legacy" if registration_qc is None else str(registration_qc.get("selected_registration_stage", "legacy"))
-    if selected_stage != "legacy" and transform_path:
-        transform = _image_transform_from_path(Path(transform_path))
+    if selected_stage != "legacy" and transform_path is not None:
+        transform = _image_transform_from_path(transform_path)
     else:
         transform = _restricted_transform_from_row(pair_transform)
     return PairMatchResult(candidates=candidates, high_matches=high_matches, balanced_matches=balanced_matches, summary=summary, transform=transform)
@@ -504,6 +506,7 @@ def run_daywise_graph_matching(
             pair_balanced=pair_balanced_table,
             pair_summary=pair_summary_rows.iloc[0],
             pair_transform=pd.Series(row._asdict()),
+            match_dir=output_dir,
             registration_qc=pair_qc_rows.iloc[0] if not pair_qc_rows.empty else None,
         )
         graph_tasks.append((

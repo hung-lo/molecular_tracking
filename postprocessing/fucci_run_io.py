@@ -12,6 +12,10 @@ import pandas as pd
 
 
 MIN_EXTRACTION_VERSION = (0, 3, 1)
+# Names the ROIs behind the extraction's own OLS fit: every signal-valid ROI, and since
+# analysis version 0.3.2 without extreme green outliers. The Fucci tools do their own fit
+# from the native table, which holds every ROI either way, so both names are fine here.
+ACCEPTED_FIT_POPULATIONS = ("all_valid_session_rois", "fit_clean_signal_valid_session_rois")
 SESSION_POPULATION_NAME = "matched_session_population_roi_metrics.csv"
 MATCHED_OBSERVATIONS_NAME = "matched_roi_log_ratio_metrics_all_observed.csv"
 GEOMETRY_NAME = "matched_roi_geometry_qc_long.csv"
@@ -47,6 +51,27 @@ def is_filesystem_root(path: PurePath) -> bool:
     """Return whether a platform-native or pure path is a filesystem root."""
 
     return bool(path.root) and path.parent == path
+
+
+def require_replaceable_output(output: Path, marker: str, schema_key: str, schema: str) -> None:
+    """Refuse to overwrite a folder that this tool did not write.
+
+    An earlier output is recognized by its ``marker`` JSON file; an empty folder is fine.
+    """
+
+    if not output.is_dir():
+        raise ValueError(f"Output is not a directory: {output}")
+    if not any(output.iterdir()):
+        return
+    try:
+        found = json.loads((output / marker).read_text(encoding="utf-8")).get(schema_key)
+    except (OSError, ValueError, AttributeError):
+        found = None
+    if found != schema:
+        raise ValueError(
+            f"Refusing to overwrite {output}: it is not an earlier output of this tool "
+            f"(no {marker} with {schema_key}={schema}). Choose another folder or remove it yourself."
+        )
 
 
 def _version_tuple(value: Any) -> tuple[int, int, int]:
@@ -126,16 +151,18 @@ def resolve_fucci_master_run(
 
     manifest = _read_json(manifest_path)
     extraction_log = _read_json(extraction_log_path)
+    current_version_text = extraction_log.get("analysis_version", "0.0.0")
     try:
-        current_version = _version_tuple(extraction_log.get("analysis_version", "0.0.0"))
+        current_version = _version_tuple(current_version_text)
     except ValueError as exc:
         raise ValueError(f"Invalid extraction analysis_version in {extraction_log_path}") from exc
     population = extraction_log.get("normalization", {}).get("population")
-    if current_version < MIN_EXTRACTION_VERSION or population != "all_valid_session_rois":
+    if current_version < MIN_EXTRACTION_VERSION or population not in ACCEPTED_FIT_POPULATIONS:
         raise ValueError(
             f"Extraction at {extraction} is not current: requires analysis_version >= "
-            f"{'.'.join(map(str, MIN_EXTRACTION_VERSION))} and normalization.population="
-            "all_valid_session_rois. Re-run the master extraction first."
+            f"{'.'.join(map(str, MIN_EXTRACTION_VERSION))} and normalization.population in "
+            f"{', '.join(ACCEPTED_FIT_POPULATIONS)}; found {current_version_text} and {population}. "
+            "Re-run the master extraction first."
         )
 
     session_population = extraction / SESSION_POPULATION_NAME

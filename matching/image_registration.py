@@ -7,7 +7,7 @@ are used only to estimate geometry, never to change the original measurements.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 import pandas as pd
@@ -83,6 +83,26 @@ class ImageTransform:
                 break
             result = updated
         return result
+
+
+TRANSFORM_FOLDER = "registration_transforms"
+
+
+def resolve_transform_path(value, match_dir: str | Path) -> Path | None:
+    """Locate a transform named in ``pairwise_registration_qc.csv``.
+
+    Runs record absolute paths, which go stale when the run is moved or copied. A
+    transform in the standard folder is therefore always taken from ``match_dir``
+    itself, never from the recorded place, which may hold another run by now.
+    """
+
+    text = "" if value is None or pd.isna(value) else str(value).strip()
+    if not text:
+        return None
+    recorded = PureWindowsPath(text) if "\\" in text else Path(text)
+    if recorded.parent.name == TRANSFORM_FOLDER:
+        return Path(match_dir) / TRANSFORM_FOLDER / recorded.name
+    return Path(match_dir) / text
 
 
 def load_image_transform(path: str | Path) -> ImageTransform:
@@ -400,6 +420,13 @@ def identity_guard_reasons(row, conflicts):
     about as good. A clearly worse baseline has wrong strong matches of its own.
     """
     if not row.get("n_anchors", 0) or _aligns_masks_clearly_better(row):
+        return []
+    return identity_change_reasons(row, conflicts)
+
+
+def identity_change_reasons(row, conflicts):
+    """Name what is suspicious about the changed matches, however good the new alignment is."""
+    if not row.get("n_anchors", 0):
         return []
     changed = int(row.get("strong_reassigned_count", 0)) + int(row.get("strong_lost_count", 0))
     reasons = []

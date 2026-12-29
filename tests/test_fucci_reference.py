@@ -59,3 +59,22 @@ def test_reference_overwrite_rejects_input_or_filesystem_root(tmp_path: Path) ->
         build_dead_reference([first, second], first, overwrite=True)
     with pytest.raises(ValueError, match="dangerous"):
         build_dead_reference([first, second], "/", overwrite=True)
+
+
+def test_reference_needs_every_session_and_only_replaces_a_reference(tmp_path: Path) -> None:
+    first = _reference_run(tmp_path, "Dead_1", 1)
+    second = _reference_run(tmp_path, "Dead_2", 2)
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "keep.csv").write_text("mine")
+    with pytest.raises(ValueError, match="not an earlier output"):
+        build_dead_reference([first, second], unrelated, overwrite=True)
+    assert (unrelated / "keep.csv").read_text() == "mine"
+    build_dead_reference([first, second], tmp_path / "reference")
+    build_dead_reference([first, second], tmp_path / "reference", overwrite=True)
+
+    path = second / "extraction" / "matched_session_population_roi_metrics.csv"
+    table = pd.read_csv(path)
+    table.loc[table["session_id"].eq("s0") | (table.groupby("session_id").cumcount() < 10)].to_csv(path, index=False)
+    with pytest.raises(ValueError, match="Session s1: Modal fit requires at least 50"):
+        build_dead_reference([first, second], tmp_path / "strict")

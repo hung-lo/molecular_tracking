@@ -76,6 +76,22 @@ def _validate_source_hashes(source: Any, log: dict[str, Any]) -> None:
             "Explicit source run does not match the color-state manifest hashes; "
             "refusing to analyze a different run."
         )
+    # The logs can stay the same while a table was edited or replaced.
+    changed = _changed_files(source.run_dir, log.get("source_input_table_sha256") or {})
+    if changed:
+        raise ValueError(
+            f"Source tables changed since the color states were computed: {', '.join(changed)}. "
+            "Run run_fucci_color_state.py again with --overwrite."
+        )
+
+
+def _changed_files(root: Path, recorded: dict[str, str]) -> list[str]:
+    """Name the files under ``root`` that are missing or no longer have their recorded hash."""
+
+    return [
+        name for name, expected in sorted(recorded.items())
+        if not (root / name).is_file() or file_sha256(root / name) != expected
+    ]
 
 
 def run_state_analysis(
@@ -111,6 +127,9 @@ def run_state_analysis(
     fit_path = color_dir / "normalization/color_state_session_fits.csv"
     if not scored_path.is_file() or not fit_path.is_file():
         raise FileNotFoundError("Color-state normalization outputs are incomplete")
+    changed = _changed_files(color_dir, log.get("output_table_sha256") or {})  # absent in older outputs
+    if changed:
+        raise ValueError(f"Color-state tables changed since they were written: {', '.join(changed)}")
     scored = pd.read_csv(scored_path)
     scored["ratio_qc_pass"] = _bool_series(scored["ratio_qc_pass"])
     if "color_state_qc_pass" in scored:
@@ -120,7 +139,11 @@ def run_state_analysis(
             scored["geometry_qc_pass"] = _bool_series(scored["geometry_qc_pass"])
     fits = pd.read_csv(fit_path)
     fits["session_id"] = fits["session_id"].astype(str)
-    session_ids = fits.sort_values("session_index")["session_id"].tolist()
+    fits = fits.sort_values("session_index")
+    session_ids = fits["session_id"].tolist()
+    # A session without a fit has no scores, so requiring it would leave no complete track.
+    pca_session_ids = fits.loc[fits["modal_slope"].notna(), "session_id"].tolist()
+    unfit_session_ids = [session_id for session_id in session_ids if session_id not in pca_session_ids]
     tracks = pd.read_csv(source.track_summary_path)  # type: ignore[arg-type]
     geometry = pd.read_csv(source.geometry_path)  # type: ignore[arg-type]
     if "geometry_qc_pass" not in scored:
@@ -148,6 +171,9 @@ def run_state_analysis(
     )
     eligibility, eligible = build_trajectory_eligibility(scored, tracks, session_ids, eligibility_config, feature_column="eclipse_z")
     matrices = build_trajectory_matrices(eligible, session_ids, feature_column="eclipse_z")
+    if unfit_session_ids:
+        fitted = build_trajectory_matrices(eligible, pca_session_ids, feature_column="eclipse_z")
+        matrices.update({key: table for key, table in fitted.items() if key.startswith("complete_")})
     matrix_names = {
         "raw": "color_z_trajectory_matrix.csv",
         "mask": "color_z_trajectory_observation_mask.csv",
@@ -163,7 +189,7 @@ def run_state_analysis(
         matrices[key].to_csv(trajectory_dir / filename, index=False)
 
     complete_raw = matrices["complete_raw"]
-    pca_result = compute_color_z_pca(complete_raw, session_ids)
+    pca_result = compute_color_z_pca(complete_raw, pca_session_ids)
     pca_tables = pca_output_tables(pca_result, fits)
     for key, filename in (("scores", "color_z_pca_scores.csv"), ("loadings", "color_z_pca_loadings.csv"), ("explained_variance", "color_z_pca_explained_variance.csv"), ("centering_summary", "color_z_pca_complete_case_centering_summary.csv")):
         pca_tables[key].to_csv(pca_dir / filename, index=False)
@@ -172,7 +198,8 @@ def run_state_analysis(
         "reference_json_sha256": log.get("reference_json_sha256"),
         "reference_robust_sd_log2": log.get("reference_robust_sd_log2"),
         "feature_column": "eclipse_z",
-        "session_ids": session_ids,
+        "session_ids": pca_session_ids,
+        "sessions_without_fit": unfit_session_ids,
         "centering": "column_mean_complete_case_population",
         "scaling": "none",
         "sign_convention": "largest_absolute_loading_positive",
@@ -207,6 +234,7 @@ def run_state_analysis(
         "source_master_run_dir": str(source.run_dir),
         "source_resolution": source_resolution,
         "feature_column": "eclipse_z",
+        "sessions_without_fit": unfit_session_ids,
         "trajectory_eligibility": {"min_sessions": eligibility_config.min_sessions, "missing_values": "preserved_as_nan", "geometry_qc_merged": True},
         "pca": {"centering": "complete_case_column_mean", "scaling": "none", "sign_convention": "largest_absolute_loading_positive"},
         "events": {"min_usable_sessions": event_min_sessions, "axis": event_axis, "window_days_for_plot": event_window_days, "all_observations_retained_in_event_table": True},

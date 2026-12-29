@@ -27,7 +27,7 @@ from affine_overlap_matcher import (  # noqa: E402
     build_sparse_overlap_table,
     greedy_one_to_one,
 )
-from image_registration import load_image_transform, restricted_transform, warp_volume  # noqa: E402
+from image_registration import load_image_transform, resolve_transform_path, restricted_transform, warp_volume  # noqa: E402
 from pairwise_shadow_diagnostics import (  # noqa: E402
     candidate_rule_diagnostics,
     diagnose_candidate_table,
@@ -390,11 +390,11 @@ def _replay_missing_pairs(
         summary = summaries_by_pair[pair]
         qc_row = registration_qc_by_pair[pair]
         selected_stage = str(qc_row["selected_registration_stage"])
-        transform_path = qc_row.get("transform_path")
+        transform_path = resolve_transform_path(qc_row.get("transform_path"), MATCH_DIR)
         if selected_stage == "legacy":
             transform = restricted_transform(pd.Series(transform_row))
-        elif transform_path is not None and not pd.isna(transform_path) and str(transform_path):
-            transform = load_image_transform(str(transform_path))
+        elif transform_path is not None:
+            transform = load_image_transform(transform_path)
         else:
             raise AssertionError(f"Selected {selected_stage} transform has no saved transform file for {pair}.")
         feature_a = features_by_session[pair[0]]

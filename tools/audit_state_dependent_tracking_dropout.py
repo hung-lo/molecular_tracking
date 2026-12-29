@@ -34,7 +34,7 @@ for _path in (ROOT, ROOT / "core", ROOT / "matching", ROOT / "postprocessing"):
 
 from project_config import load_project_config, is_relative_to  # noqa: E402
 from endpoint_evaluator import invert_restricted_transform  # noqa: E402
-from image_registration import load_image_transform, restricted_transform, warp_volume  # noqa: E402
+from image_registration import load_image_transform, resolve_transform_path, restricted_transform, warp_volume  # noqa: E402
 from fucci_color_state import fit_linear_modal_backbone  # noqa: E402
 
 
@@ -520,6 +520,16 @@ def _direct_graph_maps(edges: pd.DataFrame, source_id: str, next_id: str,
         for label in next_labels:
             third_map.setdefault(source_label, set()).update(next_to_third.get(label, set()))
     return next_map, third_map
+
+
+def _read_registration_qc(path: Path) -> pd.DataFrame:
+    """Read the registration table, locating its transforms next to it."""
+
+    table = _read_csv(path)
+    if "transform_path" in table:
+        table["transform_path"] = [
+            str(resolve_transform_path(value, path.parent) or "") for value in table["transform_path"]]
+    return table
 
 
 def _load_transform(transforms: pd.DataFrame, source_session_id: str,
@@ -1065,7 +1075,7 @@ def run_audit(*, project_config: str | Path, mouse_id: str, start_session: str,
     run = Path(run_dir).resolve() if run_dir else discover_run(config.paths.derivatives_root, mouse_id, laser_nm, *dates)
     input_paths = _find_run_paths(run, dates)
     transforms = _read_csv(input_paths["transforms"])
-    registration_qc = _read_csv(input_paths["registration_qc"]) if "registration_qc" in input_paths else pd.DataFrame()
+    registration_qc = _read_registration_qc(input_paths["registration_qc"]) if "registration_qc" in input_paths else pd.DataFrame()
     tracks = _read_csv(input_paths["tracks"])
     graph_edges = _read_csv(input_paths["edges"])
     features = _read_csv(input_paths["features"])

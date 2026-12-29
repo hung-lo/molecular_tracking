@@ -47,6 +47,10 @@ def robust_sd_mad(
     return result if return_mad else result[1]
 
 
+class ModalFitUnavailable(ValueError):
+    """The session's data cannot support a modal fit."""
+
+
 def _fit_arrays(
     data: pd.DataFrame | Any,
     green: Any | None,
@@ -121,12 +125,12 @@ def fit_linear_modal_backbone(
         raise ValueError("modal_bandwidth_scale must be positive and finite")
     red, green_values, n_fit = _fit_arrays(data, green, ratio_qc_pass)
     if n_fit < min_fit_rois:
-        raise ValueError(f"Modal fit requires at least {min_fit_rois} valid ROIs; found {n_fit}")
+        raise ModalFitUnavailable(f"Modal fit requires at least {min_fit_rois} valid ROIs; found {n_fit}")
 
     red_mean = float(np.mean(red))
     red_std = float(np.std(red))
     if not np.isfinite(red_std) or red_std <= 0:
-        raise ValueError("Modal fit requires finite, non-constant red values")
+        raise ModalFitUnavailable("Modal fit requires finite, non-constant red values")
     z = (red - red_mean) / red_std
     design = np.column_stack((np.ones(n_fit), z))
     ols_intercept_z, ols_slope_z = np.linalg.lstsq(design, green_values, rcond=None)[0]
@@ -137,7 +141,7 @@ def fit_linear_modal_backbone(
         robust_scale = float(np.std(ols_residuals, ddof=1))
         scale_fallback = True
     if not np.isfinite(robust_scale) or robust_scale <= 0:
-        raise ValueError("Modal fit residual scale is invalid or zero")
+        raise ModalFitUnavailable("Modal fit residual scale is invalid or zero")
     bandwidth = float(modal_bandwidth_scale * robust_scale)
 
     def objective(parameters: np.ndarray) -> float:
@@ -181,25 +185,21 @@ def fit_session_modal_fits(
     *,
     min_fit_rois: int = 50,
     modal_bandwidth_scale: float = MODAL_BANDWIDTH_SCALE,
+    allow_unestimable: bool = False,
 ) -> pd.DataFrame:
-    """Fit one modal backbone per session and calculate native-population diagnostics."""
+    """Fit one modal backbone per session and calculate native-population diagnostics.
+
+    With ``allow_unestimable``, a session that cannot be fit keeps its row with empty
+    fit values, ``fit_status`` ``not_estimable`` and the reason, instead of raising. At
+    least one session must be fit.
+    """
 
     if "session_id" not in population:
         raise ValueError("Session modal fits require a session_id column")
     rows: list[dict[str, Any]] = []
     for session_id, group in population.groupby(population["session_id"].astype(str), sort=False):
-        fit = fit_linear_modal_backbone(
-            group,
-            min_fit_rois=min_fit_rois,
-            modal_bandwidth_scale=modal_bandwidth_scale,
-        )
-        valid = _fit_arrays(group, None, None)
-        red, green, _ = valid
-        predicted = fit.predict(red)
-        residual_valid = np.isfinite(predicted) & (predicted > 0)
-        log_residuals = np.log2(green[residual_valid] / predicted[residual_valid])
-        residual_mad, residual_sd = robust_sd_mad(log_residuals, return_mad=True)
         source = group.iloc[0]
+        red, green, n_valid = _fit_arrays(group, None, None)
         row = {
             "session_id": str(session_id),
             "session_index": int(source["session_index"]),
@@ -207,7 +207,24 @@ def fit_session_modal_fits(
             "acquisition_date": source.get("acquisition_date"),
             "elapsed_days": source.get("elapsed_days", np.nan),
             "n_native_rois": int(len(group)),
-            "n_fit_rois": int(fit.n_fit_rois),
+            "n_fit_rois": n_valid,
+        }
+        try:
+            fit = fit_linear_modal_backbone(
+                group,
+                min_fit_rois=min_fit_rois,
+                modal_bandwidth_scale=modal_bandwidth_scale,
+            )
+        except ModalFitUnavailable as exc:
+            if not allow_unestimable:
+                raise ModalFitUnavailable(f"Session {session_id}: {exc}") from exc
+            rows.append({**row, "modal_fit_success": False, "fit_status": "not_estimable", "fit_reason": str(exc)})
+            continue
+        predicted = fit.predict(red)
+        residual_valid = np.isfinite(predicted) & (predicted > 0)
+        log_residuals = np.log2(green[residual_valid] / predicted[residual_valid])
+        residual_mad, residual_sd = robust_sd_mad(log_residuals, return_mad=True)
+        row.update({
             "modal_slope": fit.modal_slope,
             "modal_intercept": fit.modal_intercept,
             "ols_slope": fit.ols_slope,
@@ -224,7 +241,9 @@ def fit_session_modal_fits(
             "residual_median_log2": float(np.median(log_residuals)),
             "residual_mad_log2": float(residual_mad),
             "residual_robust_sd_log2": float(residual_sd),
-        }
+            "fit_status": "valid",
+            "fit_reason": "",
+        })
         if residual_sd > 0 and np.isfinite(residual_sd):
             row.update({
                 "fraction_below_minus_1_session_rsd": float(np.mean(log_residuals < -residual_sd)),
@@ -238,7 +257,10 @@ def fit_session_modal_fits(
                 "fraction_above_plus_1_session_rsd", "fraction_above_plus_2_session_rsd",
             )})
         rows.append(row)
-    return pd.DataFrame(rows).sort_values("session_index").reset_index(drop=True)
+    fits = pd.DataFrame(rows).sort_values("session_index").reset_index(drop=True)
+    if not fits["fit_status"].eq("valid").any():
+        raise ModalFitUnavailable(f"No session could be fit; the first reason was: {fits['fit_reason'].iloc[0]}")
+    return fits
 
 
 def color_state_bin(color_z: float) -> str | None:
@@ -312,6 +334,7 @@ def score_color_state_table(
     result.loc[raw_ratio_valid, "log2_eclipse_ratio"] = np.log2(result.loc[raw_ratio_valid, "eclipse_ratio"])
     valid_prediction = np.isfinite(predicted) & (predicted > 0)
     reasons.loc[ratio_valid & valid_signal & ~valid_prediction] = "nonpositive_or_nonfinite_predicted_green"
+    reasons.loc[ratio_valid & valid_signal & result["modal_slope"].isna()] = "session_fit_not_estimable"
     valid = ratio_valid & valid_signal & valid_prediction
     result.loc[valid, "green_over_expected"] = green[valid] / predicted[valid]
     result.loc[valid, "log2_green_over_expected"] = np.log2(result.loc[valid, "green_over_expected"])

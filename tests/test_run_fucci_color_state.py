@@ -78,3 +78,85 @@ def test_state_analysis_writes_color_z_trajectory_and_pca_outputs(tmp_path: Path
     assert analysis_log["source_resolution"] == "structural"
     with pytest.raises(ValueError, match="does not match"):
         run_state_analysis(moved_output, run_dir=other, event_min_sessions=2, overwrite=True)
+
+
+def test_overwrite_only_replaces_an_earlier_color_state_output(tmp_path: Path, monkeypatch) -> None:
+    root, reference = _master_run(tmp_path)
+    for folder in (root / "matching", root / "extraction", root / "matching" / "new"):
+        folder.mkdir(exist_ok=True)
+        (folder / "keep.csv").write_text("mine")
+        with pytest.raises(ValueError, match="protected"):
+            run_color_state(root, reference, output_dir=folder, overwrite=True)
+        assert (folder / "keep.csv").read_text() == "mine"
+
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "keep.csv").write_text("mine")
+    with pytest.raises(ValueError, match="not an earlier output"):
+        run_color_state(root, reference, output_dir=unrelated, overwrite=True)
+    assert (unrelated / "keep.csv").read_text() == "mine"
+
+    output = tmp_path / "states"
+    run_color_state(root, reference, output_dir=output)
+    (output / "stale.csv").write_text("old")
+    result = run_color_state(root, reference, output_dir=output, overwrite=True)
+    assert not (output / "stale.csv").exists()
+    assert all(Path(path).is_file() for path in result["output_paths"].values())
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    manifest = (output / "run_manifest.json").read_text()
+    monkeypatch.setattr("run_fucci_color_state.plot_color_z_distribution", fail)
+    with pytest.raises(RuntimeError, match="disk full"):
+        run_color_state(root, reference, output_dir=output, overwrite=True)
+    assert (output / "run_manifest.json").read_text() == manifest
+    assert not list(tmp_path.glob(".states*"))
+
+
+@pytest.mark.parametrize("table", [
+    "extraction/matched_session_population_roi_metrics.csv",
+    "extraction/matched_roi_geometry_qc_long.csv",
+    "postprocess/fucci_color_state/normalization/matched_roi_color_state_all_observed.csv",
+])
+def test_state_analysis_refuses_tables_changed_since_scoring(tmp_path: Path, table: str) -> None:
+    root, reference = _master_run(tmp_path)
+    run_color_state(root, reference)
+    path = root / table
+    path.write_text(path.read_text() + "\n")
+    with pytest.raises(ValueError, match=path.name):
+        run_state_analysis(root / "postprocess/fucci_color_state", event_min_sessions=2)
+
+
+def test_session_with_too_few_rois_is_left_out_with_a_reason(tmp_path: Path) -> None:
+    root, reference = _master_run(tmp_path)
+    native_path = root / "extraction" / "matched_session_population_roi_metrics.csv"
+    native = pd.read_csv(native_path)
+    native = native.loc[native["session_id"].ne("s1") | (native.groupby("session_id").cumcount() < 10)]
+    native.to_csv(native_path, index=False)
+
+    log = run_color_state(root, reference)
+    output = root / "postprocess/fucci_color_state"
+    assert len(log["warnings"]) == 1 and "s1" in log["warnings"][0] and "found 10" in log["warnings"][0]
+    fits = pd.read_csv(output / "normalization/color_state_session_fits.csv").set_index("session_id")
+    assert fits["fit_status"].to_dict() == {"s0": "valid", "s1": "not_estimable", "s2": "valid"}
+    assert np.isnan(fits.loc["s1", "modal_slope"]) and fits.loc["s1", "n_fit_rois"] == 10
+    scored = pd.read_csv(output / "normalization/matched_roi_color_state_all_observed.csv").set_index("session_id")
+    assert scored["eclipse_z"].notna().to_dict() == {"s0": True, "s1": False, "s2": True}
+    assert scored.loc["s1", "eclipse_state_qc_reason"] == "session_fit_not_estimable"
+
+    run_state_analysis(output, event_min_sessions=2)
+    loadings = pd.read_csv(output / "pca/color_z_pca_loadings.csv")
+    assert set(loadings["session_id"]) == {"s0", "s2"}
+    trajectories = pd.read_csv(output / "trajectory/color_z_trajectory_matrix.csv")
+    assert trajectories["s1"].isna().all()
+    assert json.loads((output / "state_analysis_run_log.json").read_text())["sessions_without_fit"] == ["s1"]
+
+
+def test_color_state_fails_when_no_session_can_be_fit(tmp_path: Path) -> None:
+    root, reference = _master_run(tmp_path)
+    native_path = root / "extraction" / "matched_session_population_roi_metrics.csv"
+    native = pd.read_csv(native_path)
+    native.loc[native.groupby("session_id").cumcount() < 10].to_csv(native_path, index=False)
+    with pytest.raises(ValueError, match="No session could be fit"):
+        run_color_state(root, reference)

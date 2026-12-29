@@ -64,3 +64,15 @@ def test_comparison_chooses_and_records_representative_session(tmp_path: Path) -
     assert result["representative_sessions"]["Dead_1"]["session_index"] == 0
     assert (output / "comparison_session_state_occupancy.csv").is_file()
     assert (output / "comparison_green_red_sd_zones.png").is_file()
+
+
+def test_comparison_overwrite_keeps_an_unrelated_folder(tmp_path: Path) -> None:
+    first = _color_state_dir(tmp_path, "dead1", [5, 20])
+    unrelated = tmp_path / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "keep.csv").write_text("mine")
+    with pytest.raises(ValueError, match="not an earlier output"):
+        compare_color_state_runs([first], unrelated, overwrite=True)
+    assert (unrelated / "keep.csv").read_text() == "mine"
+    compare_color_state_runs([first], tmp_path / "comparison")
+    compare_color_state_runs([first], tmp_path / "comparison", overwrite=True)

@@ -23,12 +23,22 @@ def _z_column(observations: pd.DataFrame) -> str:
     raise ValueError("Event analysis requires eclipse_z")
 
 
+def _without_failed_values(observations: pd.DataFrame) -> pd.DataFrame:
+    """Blank the score and state of observations that failed signal QC; keep their rows."""
+
+    qc_column = next((name for name in ("eclipse_state_qc_pass", "color_state_qc_pass") if name in observations), None)
+    if qc_column is None:
+        return observations
+    failed = ~observations[qc_column].astype(str).str.lower().isin({"true", "1", "yes"})
+    output = observations.copy()
+    for column, blank in (("eclipse_z", np.nan), ("color_z", np.nan), ("eclipse_state_bin", None), ("color_state_bin", None)):
+        if column in output:
+            output[column] = output[column].mask(failed, blank)
+    return output
+
+
 def _usable_count(group: pd.DataFrame) -> int:
-    qc_column = "eclipse_state_qc_pass" if "eclipse_state_qc_pass" in group else "color_state_qc_pass" if "color_state_qc_pass" in group else None
-    if qc_column is not None:
-        valid = group[qc_column].astype(str).str.lower().isin({"true", "1", "yes"})
-    else:
-        valid = pd.to_numeric(group[_z_column(group)], errors="coerce").notna()
+    valid = pd.to_numeric(group[_z_column(group)], errors="coerce").notna()
     return int(group.loc[valid, "session_id"].astype(str).nunique()) if "session_id" in group else int(valid.sum())
 
 
@@ -47,6 +57,7 @@ def detect_middle_entry_events(
         raise ValueError(f"Event observations are missing: {', '.join(sorted(missing))}")
     group_columns = _group_columns(observations)
     z_column = _z_column(observations)
+    observations = _without_failed_values(observations)
     rows: list[dict[str, object]] = []
     for group_key, group in observations.groupby(group_columns, sort=False, dropna=False):
         group = group.sort_values("session_index", kind="stable").reset_index(drop=True)
@@ -128,6 +139,7 @@ def build_event_aligned_observations(
     rows: list[dict[str, object]] = []
     if events.empty:
         return pd.DataFrame(columns=columns)
+    observations = _without_failed_values(observations)
     group_columns = [column for column in ("match_policy", "track_uid", "roi_id") if column in observations and column in events]
     for _, event in events.iterrows():
         mask = pd.Series(True, index=observations.index)

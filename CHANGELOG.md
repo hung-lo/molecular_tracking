@@ -9,6 +9,7 @@
 - Fixed the Fucci tools rejecting every extraction since analysis version 0.3.2.
 - Fucci `--overwrite` only replaces an earlier output of the same tool. It could delete `matching/` or any other folder it was pointed at.
 - Fucci state analysis stops when a source table changed after scoring, and ignores observations that failed signal QC when it looks for events.
+- Fucci event results can change if segmentation QC limits are set: events now skip observations that failed geometry QC, as trajectories and PCA already did.
 - A Fucci session with too few ROIs is left empty with a reason instead of stopping the whole run. The Dead reference still requires every session.
 - Moved or copied runs find their own saved image transforms. The local segmentation rescue now uses these instead of the reduced CSV values.
 - `pairwise_registration_qc.csv` marks accepted image alignments whose changed matches deserve a review. `pairwise_summary.csv` no longer shows the mask-only residual next to an image alignment.

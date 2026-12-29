@@ -160,3 +160,27 @@ def test_color_state_fails_when_no_session_can_be_fit(tmp_path: Path) -> None:
     native.loc[native.groupby("session_id").cumcount() < 10].to_csv(native_path, index=False)
     with pytest.raises(ValueError, match="No session could be fit"):
         run_color_state(root, reference)
+
+
+def test_state_analysis_leaves_geometry_failures_out_of_events(tmp_path: Path) -> None:
+    root, reference = _master_run(tmp_path)
+    # A second, steady track keeps one complete case for PCA when the first loses a session.
+    for name, changes in (
+        ("matched_roi_log_ratio_metrics_all_observed.csv", {"track_uid": "track2", "roi_id": 2, "green": 10.0}),
+        ("matched_roi_geometry_qc_long.csv", {"roi_id": 2}),
+        ("matched_track_qc_summary.csv", {"track_uid": "track2", "roi_id": 2}),
+    ):
+        table = pd.read_csv(root / "extraction" / name)
+        pd.concat([table, table.assign(**changes)], ignore_index=True).to_csv(root / "extraction" / name, index=False)
+    run_color_state(root, reference)
+    output = root / "postprocess/fucci_color_state"
+    run_state_analysis(output, event_min_sessions=2)
+    assert pd.read_csv(output / "events/color_state_entry_events.csv")["onset_session_id"].tolist() == ["s1"]
+
+    geometry_path = root / "extraction/matched_roi_geometry_qc_long.csv"
+    geometry = pd.read_csv(geometry_path)
+    geometry["geometry_qc_pass"] = ~(geometry["roi_id"].eq(1) & geometry["session_index"].eq(1))
+    geometry.to_csv(geometry_path, index=False)
+    run_color_state(root, reference, overwrite=True)
+    run_state_analysis(output, event_min_sessions=2)
+    assert pd.read_csv(output / "events/color_state_entry_events.csv")["onset_session_id"].tolist() == ["s2"]

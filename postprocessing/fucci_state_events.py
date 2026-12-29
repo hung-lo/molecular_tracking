@@ -24,12 +24,17 @@ def _z_column(observations: pd.DataFrame) -> str:
 
 
 def _without_failed_values(observations: pd.DataFrame) -> pd.DataFrame:
-    """Blank the score and state of observations that failed signal QC; keep their rows."""
+    """Blank the score and state of observations that failed signal or geometry QC; keep their rows.
 
-    qc_column = next((name for name in ("eclipse_state_qc_pass", "color_state_qc_pass") if name in observations), None)
-    if qc_column is None:
-        return observations
-    failed = ~observations[qc_column].astype(str).str.lower().isin({"true", "1", "yes"})
+    As for trajectories, geometry QC only counts when it was evaluated for some observation.
+    """
+
+    qc_columns = [name for name in ("eclipse_state_qc_pass", "color_state_qc_pass") if name in observations][:1]
+    if "geometry_qc_pass" in observations and observations["geometry_qc_pass"].notna().any():
+        qc_columns.append("geometry_qc_pass")
+    failed = pd.Series(False, index=observations.index)
+    for column in qc_columns:
+        failed |= ~observations[column].astype(str).str.lower().isin({"true", "1", "yes"})
     output = observations.copy()
     for column, blank in (("eclipse_z", np.nan), ("color_z", np.nan), ("eclipse_state_bin", None), ("color_state_bin", None)):
         if column in output:

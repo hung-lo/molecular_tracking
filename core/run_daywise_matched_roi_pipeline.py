@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import argparse
@@ -39,6 +40,7 @@ from roi_log_ratio_analysis import (
 from parallel_tasks import run_tasks
 from session_manifest import SessionRecord, load_session_manifest, validate_manifest_for_intensity
 from session_population_normalization import (
+    FIT_POPULATION_NAME,
     extract_session_population,
     fit_session_population,
     measure_sessions,
@@ -171,6 +173,22 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def hash_session_inputs(records: list[SessionRecord], workers: int = 1) -> dict[str, dict[str, str]]:
+    """Hash the files each session is measured from, keyed by session ID and file kind."""
+
+    files = [
+        (str(record.session_id), kind, path)
+        for record in records
+        for kind, path in (("mask", record.mask_path), ("red", record.red_image_path), ("green", record.green_image_path))
+    ]
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        digests = executor.map(_sha256_file, [path for _, _, path in files])
+        hashes: dict[str, dict[str, str]] = {}
+        for (session_id, kind, _), digest in zip(files, digests):
+            hashes.setdefault(session_id, {})[kind] = digest
+    return hashes
 
 
 def _safe_package_version(package_name: str) -> str | None:
@@ -1036,6 +1054,8 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
     qc_config = config.segmentation_qc()
     trajectory_config = config.trajectory_eligibility()
 
+    # Hashed before measuring: a file replaced meanwhile then no longer matches on resume.
+    input_sha256 = hash_session_inputs(manifest_records, workers)
     measurements = measure_sessions(manifest_records, workers)
     session_population = extract_session_population(
         required_manifest_records,
@@ -1492,7 +1512,7 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
         "config": asdict(config),
         "segmentation_qc_config": asdict(qc_config),
         "segmentation_qc_status": segmentation_qc_status,
-        "normalization": {"population": "fit_clean_signal_valid_session_rois", "regression": "OLS_with_intercept", "fit_population_rule": fit_summary["fit_population_rule"].iloc[0] if not fit_summary.empty and "fit_population_rule" in fit_summary.columns else None, "signal_validity_rule": "corrected_green_gt_0_and_corrected_red_gt_0", "epsilon": config.epsilon, "green_dark": config.green_dark, "red_dark": config.red_dark, "missing_fit_semantics": "unestimable session coefficients and normalized residuals remain NaN; status/reason are recorded in fit and coverage tables"},
+        "normalization": {"population": FIT_POPULATION_NAME, "regression": "OLS_with_intercept", "fit_population_rule": fit_summary["fit_population_rule"].iloc[0] if not fit_summary.empty and "fit_population_rule" in fit_summary.columns else None, "signal_validity_rule": "corrected_green_gt_0_and_corrected_red_gt_0", "epsilon": config.epsilon, "green_dark": config.green_dark, "red_dark": config.red_dark, "missing_fit_semantics": "unestimable session coefficients and normalized residuals remain NaN; status/reason are recorded in fit and coverage tables"},
         "canonical_population": {"policy": canonical_policy, "n_primary_final_tracks": int(len(primary_final)), "n_primary_final_strict_tracks": int(len(primary_final_strict))},
         "longest_supported_window": window_selection,
         "session_coverage_fit_qc": session_coverage_qc.to_dict("records"),
@@ -1502,6 +1522,7 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
         "manifest_path": str(config.manifest),
         "match_dir": str(match_dir),
         "manifest_sha256": _sha256_file(Path(config.manifest).resolve()),
+        "input_sha256": input_sha256,
         "match_run_log_sha256": _sha256_file(match_paths["run_log"]),
         "match_tracks_sha256": {
             policy: _sha256_file(match_paths[f"tracks_{policy}"]) for policy in requested_policies

@@ -794,3 +794,33 @@ def test_empty_strict_cohort_is_reported_with_full_table_headers(tmp_path: Path)
     assert strict_metrics.columns.tolist() == metrics.columns.tolist()
     summary = next(extraction.glob("SUMMARY*.md")).read_text(encoding="utf-8")
     assert "primary_final_strict (not review_required): `0`" in summary
+
+
+def test_resume_extracts_again_when_an_image_changed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _synthetic_master_config(tmp_path)
+    run_dir = master.run_master_pipeline(config)
+    log_path = run_dir / "extraction" / "run_log.json"
+
+    def s1_green() -> float:
+        table = pd.read_csv(run_dir / "extraction" / "matched_session_population_roi_metrics.csv")
+        return float(table.loc[table["session_id"].eq("s1"), "green"].mean())
+
+    before = s1_green()
+    green_path = tmp_path / "s1_green.tif"
+    tifffile.imwrite(green_path, tifffile.imread(green_path) + 200)
+    capsys.readouterr()
+    master.run_master_pipeline(replace(config, resume=True))
+    assert "Changed: green file of s1" in capsys.readouterr().out
+    assert s1_green() == pytest.approx(before + 200)
+
+    master.run_master_pipeline(replace(config, resume=True))
+    assert "Reusing existing extraction output" in capsys.readouterr().out
+
+    # Extractions made before the input hashes were recorded cannot be checked.
+    log = json.loads(log_path.read_text(encoding="utf-8"))
+    del log["input_sha256"]
+    log_path.write_text(json.dumps(log), encoding="utf-8")
+    master.run_master_pipeline(replace(config, resume=True))
+    assert "did not record them" in capsys.readouterr().out

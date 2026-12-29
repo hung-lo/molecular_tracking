@@ -68,11 +68,13 @@ from parallel_tasks import BackgroundTask, draw_off_screen, run_tasks
 from run_daywise_graph_matching import record_matching_qc, run_daywise_graph_matching, run_matching_qc
 from run_daywise_matched_roi_pipeline import (
     DaywiseMatchedPipelineConfig,
+    hash_session_inputs,
     run_daywise_matched_roi_pipeline,
 )
 from run_daywise_roi_matching import validate_matching_settings
 from run_weekly_matched_output_quick_plots import build_quick_plots
 from run_ranked_roi_quick_views import build_ranked_roi_views
+from session_population_normalization import FIT_POPULATION_NAME
 from session_manifest import SessionRecord, load_session_manifest, validate_manifest_for_intensity
 
 
@@ -544,7 +546,7 @@ def _has_current_extraction(extraction_dir: Path) -> bool:
         version = tuple(int(part) for part in str(payload.get("analysis_version", "0.0.0")).split(".")[:3])
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return False
-    return version >= MIN_REUSABLE_EXTRACTION_VERSION and payload.get("normalization", {}).get("population") == "fit_clean_signal_valid_session_rois"
+    return version >= MIN_REUSABLE_EXTRACTION_VERSION and payload.get("normalization", {}).get("population") == FIT_POPULATION_NAME
 
 
 def _verify_resume_session_selection(
@@ -611,8 +613,12 @@ def _verify_resume_session_selection(
 def _extraction_reuse_blockers(
     extraction_dir: Path,
     expected_config: DaywiseMatchedPipelineConfig,
+    workers: int = 1,
 ) -> list[str]:
-    """Name what differs between a saved extraction and the requested one."""
+    """Name what differs between a saved extraction and the requested one.
+
+    The images and masks are only read when nothing else differs.
+    """
 
     payload = json.loads((extraction_dir / "run_log.json").read_text(encoding="utf-8"))
     saved = payload.get("config") or {}
@@ -630,7 +636,18 @@ def _extraction_reuse_blockers(
     }
     if payload.get("match_tracks_sha256") != expected_tracks:
         blockers.append("matched tracks")
-    return blockers
+    if blockers:
+        return blockers
+    measured = payload.get("input_sha256")
+    if not measured:
+        return ["input files (this extraction did not record them)"]
+    current = hash_session_inputs(load_session_manifest(expected_config.manifest), workers)
+    return [
+        f"{kind} file of {session_id}"
+        for session_id, hashes in current.items()
+        for kind, digest in hashes.items()
+        if measured.get(session_id, {}).get(kind) != digest
+    ]
 
 
 def _node_to_track_lookup(tracks: pd.DataFrame) -> dict[tuple[str, int], tuple[str, int]]:
@@ -1545,7 +1562,7 @@ def _run_master_pipeline(config: MasterPipelineConfig, cleanups: list[Callable[[
     )
     reuse_extraction = config.resume and _has_current_extraction(extraction_dir)
     if reuse_extraction:
-        blockers = _extraction_reuse_blockers(extraction_dir, extraction_config)
+        blockers = _extraction_reuse_blockers(extraction_dir, extraction_config, int(config.pair_workers))
         if blockers:
             reuse_extraction = False
             _log(

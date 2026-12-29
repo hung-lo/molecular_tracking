@@ -66,6 +66,11 @@ def evaluate_pair(job):
     tr = _pair(pd.read_csv(matching / "pairwise_transforms.csv"), a, b)
     if len(tr) != 1:
         raise ValueError("Expected one saved pair transform.")
+    saved_method = str(tr.iloc[0].get("method", ""))
+    if saved_method.startswith("image_"):
+        raise ValueError(
+            f"The saved pair already uses {saved_method}, which pairwise_transforms.csv only holds in part. "
+            "Compare against a run made with --registration-mode legacy.")
     baseline_transform = restricted_transform(tr.iloc[0])
     base_file = matching / "pairwise_matches_graph.csv"
     if not base_file.exists():

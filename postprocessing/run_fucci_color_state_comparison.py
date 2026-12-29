@@ -19,7 +19,10 @@ for _path in (_ROOT, _ROOT / "postprocessing", _ROOT / "plotting"):
         sys.path.insert(0, str(_path))
 
 from plotting.fucci_color_state_plots import plot_comparison_distributions, plot_comparison_modal_fits, plot_comparison_state_percentages
-from fucci_run_io import is_filesystem_root
+from fucci_run_io import is_filesystem_root, require_replaceable_output
+
+
+COMPARISON_SCHEMA_VERSION = "fucci_color_state_comparison_v1"
 
 
 def _label(color_dir: Path, log: dict[str, Any], index: int, labels: list[str] | None) -> str:
@@ -90,8 +93,7 @@ def compare_color_state_runs(
     if output.exists():
         if not overwrite:
             raise FileExistsError(f"Comparison output already exists: {output}; use --overwrite")
-        if not output.is_dir():
-            raise ValueError(f"Comparison output is not a directory: {output}")
+        require_replaceable_output(output, "run_log.json", "schema_version", COMPARISON_SCHEMA_VERSION)
         shutil.rmtree(output)
     output.mkdir(parents=True)
     distribution_tables = [(run["label"], run["native_scored"]) for run in runs]
@@ -107,7 +109,7 @@ def compare_color_state_runs(
     occupancy_table.to_csv(output / "comparison_session_state_occupancy.csv", index=False)
     plot_comparison_state_percentages(occupancy_table, output / "comparison_state_bin_percentages.png")
     chosen_sessions = {run["label"]: {"session_id": str(run["chosen"]["session_id"]), "session_index": int(run["chosen"]["session_index"]), "strong_low_percentage": float(run["chosen"]["pct_strong_low"])} for run in runs}
-    result = {"schema_version": "fucci_color_state_comparison_v1", "representative_sessions": chosen_sessions, "native_observation_counts": {run["label"]: int(len(run["native_scored"])) for run in runs}}
+    result = {"schema_version": COMPARISON_SCHEMA_VERSION, "representative_sessions": chosen_sessions, "native_observation_counts": {run["label"]: int(len(run["native_scored"])) for run in runs}}
     (output / "run_log.json").write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     return result
 

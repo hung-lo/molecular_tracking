@@ -16,7 +16,7 @@ import pandas as pd
 import tifffile
 from scipy import ndimage as ndi
 
-from audit_state_dependent_tracking_dropout import _fit_historical_state, _load_transform
+from audit_state_dependent_tracking_dropout import _fit_historical_state, _load_transform, _read_registration_qc
 
 
 def _median(values) -> float:
@@ -209,7 +209,7 @@ def main() -> None:
     features = pd.read_csv(run / "matching" / "roi_features.csv", low_memory=False)
     transforms = pd.read_csv(run / "matching" / "pairwise_transforms.csv", low_memory=False)
     registration_path = run / "matching" / "pairwise_registration_qc.csv"
-    registration_qc = pd.read_csv(registration_path, low_memory=False) if registration_path.is_file() else None
+    registration_qc = _read_registration_qc(registration_path) if registration_path.is_file() else None
     session_ids = {str(value)[-8:]: str(value) for value in native.session_id.astype(str).unique()}
     if any(date not in session_ids for date in dates):
         raise ValueError(f"Missing native session IDs for {dates}")

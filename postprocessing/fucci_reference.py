@@ -15,11 +15,12 @@ import numpy as np
 import pandas as pd
 
 from fucci_color_state import MODAL_BANDWIDTH_SCALE, MODAL_METHOD, STATE_THRESHOLDS, fit_session_modal_fits, robust_sd_mad
-from fucci_run_io import file_sha256, is_filesystem_root, resolve_fucci_master_run
+from fucci_run_io import file_sha256, is_filesystem_root, require_replaceable_output, resolve_fucci_master_run
 from plotting.fucci_color_state_plots import plot_dead_reference_residuals, plot_dead_reference_robust_sd
 
 
 REFERENCE_SCHEMA_VERSION = "fucci_dead_color_reference_v1"
+REFERENCE_NAME = "fucci_dead_color_reference.json"
 
 
 def aggregate_equal_mouse_reference(sessions: pd.DataFrame) -> tuple[pd.DataFrame, float]:
@@ -69,8 +70,7 @@ def _prepare_output(output_dir: Path, overwrite: bool) -> None:
     if output_dir.exists():
         if not overwrite:
             raise FileExistsError(f"Reference output already exists: {output_dir}; use --overwrite")
-        if not output_dir.is_dir():
-            raise ValueError(f"Reference output is not a directory: {output_dir}")
+        require_replaceable_output(output_dir, REFERENCE_NAME, "schema_version", REFERENCE_SCHEMA_VERSION)
         for child in output_dir.iterdir():
             if child.is_dir():
                 shutil.rmtree(child)
@@ -196,7 +196,7 @@ def build_dead_reference(
         "python_version": sys.version,
         "package_versions": _package_versions(),
     }
-    (output / "fucci_dead_color_reference.json").write_text(
+    (output / REFERENCE_NAME).write_text(
         json.dumps(reference, indent=2, sort_keys=True), encoding="utf-8"
     )
     summary = [

@@ -5,6 +5,13 @@
 - Matching results change: the local image alignment is now tried when the affine step before it only lost matches. It used to be skipped, so those session pairs fell back to `legacy` even if the local alignment would have passed every check (`image_registration_v4`).
 - Matching results change: the coarse depth shift now compares the 3D ROI layout instead of the number of ROIs per plane, which could pick an impossible shift and leave a session pair almost unmatched (`affine_overlap_v2`; also used by the cross-laser mapper).
 - Matching results change: a clearly better image alignment is no longer rejected because it disagrees with strong matches from a much worse mask-only alignment. Session pairs that fell back to `legacy` for that reason now use the image alignment (`image_registration_v3`).
+- Fixed `--resume` keeping old intensities after a red, green or mask file changed, and reusing a matching folder with missing files. Extractions from before this change are redone once, and saved session pairs are calculated again once; matching results stay the same.
+- Fixed the Fucci tools rejecting every extraction since analysis version 0.3.2.
+- Fucci `--overwrite` only replaces an earlier output of the same tool. It could delete `matching/` or any other folder it was pointed at.
+- Fucci state analysis stops when a source table changed after scoring, and ignores observations that failed signal QC when it looks for events.
+- A Fucci session with too few ROIs is left empty with a reason instead of stopping the whole run. The Dead reference still requires every session.
+- Moved or copied runs find their own saved image transforms. The local segmentation rescue now uses these instead of the reduced CSV values.
+- `pairwise_registration_qc.csv` marks accepted image alignments whose changed matches deserve a review. `pairwise_summary.csv` no longer shows the mask-only residual next to an image alignment.
 - Added policy-aware daywise and graph matching support.
 - Added automatic QC integration for matching runs.
 - Added elapsed-day downstream analysis support.

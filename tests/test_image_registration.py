@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -7,7 +9,7 @@ from affine_overlap_matcher import VoxelSpacing, extract_roi_features
 from image_registration import (
     ImageTransform, warp_volume, match_transformed_masks, correspondence_changes,
     identity_conflicts, classify_identity_conflicts, identity_guard_reasons,
-    guard_reasons, prepare_images, fit_image_affine, fit_smooth_field, image_quality,
+    identity_change_reasons, resolve_transform_path, guard_reasons, prepare_images, fit_image_affine, fit_smooth_field, image_quality,
 )
 
 
@@ -155,3 +157,27 @@ def test_evaluator_refuses_overwriting_output(tmp_path):
     with pytest.raises(FileExistsError):
         main(['--pairs',str(pairs),'--output',str(output)])
     assert sentinel.read_text()=='original'
+
+
+def test_exempt_alignment_still_reports_contradicted_matches():
+    # Clearly better by mask overlap, so accepted; the contradicted matches stay visible.
+    row = dict(n_anchors=800, strong_candidate_count=1100, strong_reassigned_count=150,
+               strong_lost_count=0, strong_retention_pct=81.25)
+    conflicts = pd.DataFrame(dict(cycle_category=["old_supported_by_cycle"]*150))
+    assert identity_guard_reasons(row, conflicts) == []
+    assert "cycle_contradicts_changed_identity" in identity_change_reasons(row, conflicts)
+    assert identity_change_reasons({}, pd.DataFrame()) == identity_guard_reasons({}, pd.DataFrame()) == []
+
+
+@pytest.mark.parametrize("recorded", [
+    "/old/place/matching/registration_transforms/pair_0003.npz",
+    "C:\\old\\matching\\registration_transforms\\pair_0003.npz",
+    "registration_transforms/pair_0003.npz",
+])
+def test_saved_transform_is_taken_from_the_run_being_read(tmp_path, recorded):
+    assert resolve_transform_path(recorded, tmp_path) == tmp_path / "registration_transforms" / "pair_0003.npz"
+
+
+def test_transform_outside_the_standard_folder_keeps_its_path(tmp_path):
+    assert resolve_transform_path("/elsewhere/pair.npz", tmp_path) == Path("/elsewhere/pair.npz")
+    assert all(resolve_transform_path(value, tmp_path) is None for value in ("", float("nan"), None))

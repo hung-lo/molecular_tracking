@@ -7,6 +7,7 @@ import types
 
 import numpy as np
 import pandas as pd
+import pytest
 from pathlib import Path
 
 import postprocessing.local_segmentation_rescue as rescue
@@ -347,3 +348,29 @@ def test_transform_graph_direct_and_composed_provenance():
     assert composed is not None and composed[1] == "composed"
     assert np.allclose(direct[0], [9, 18, 27])
     assert np.allclose(composed[0], [8, 16, 24])
+
+
+def test_projection_uses_the_saved_image_transform(tmp_path: Path):
+    from run_daywise_roi_matching import _pair_transform_row, _save_image_transform
+    from image_registration import ImageTransform
+
+    # Tilt (z depends on y) and local deformation have no column in the CSV.
+    flow = np.zeros((3, 4, 20, 20), np.float32)
+    flow[2] = 1.5
+    image = ImageTransform([[1, .05, 0], [0, 1, 0], [0, 0, 1]], [0, 2, 0], flow, np.ones(3), method="image_affine_local")
+    folder = tmp_path / "registration_transforms"
+    folder.mkdir()
+    _save_image_transform(folder / "pair_0000.npz", image)
+    transforms = pd.DataFrame([_pair_transform_row(image, day_a="s0", day_b="s1", pair_gap=1)])
+    qc = pd.DataFrame([{"day_a": "s0", "day_b": "s1", "selected_registration_stage": "image_affine_local",
+                        "transform_path": "/moved/away/registration_transforms/pair_0000.npz"}])
+    point = np.array([2.0, 10.0, 10.0])
+    graph = TransformGraph(transforms, qc, tmp_path)
+    there = graph.project("s0", "s1", point)[0]
+    assert np.allclose(there, image.inverse(point[None, :])[0])
+    assert np.allclose(graph.project("s1", "s0", there)[0], point, atol=1e-3)
+    assert np.abs(TransformGraph(transforms).project("s0", "s1", point)[0] - there).max() > 1
+
+    (folder / "pair_0000.npz").unlink()
+    with pytest.raises(ValueError, match="missing"):
+        TransformGraph(transforms, qc, tmp_path)

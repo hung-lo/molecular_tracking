@@ -24,10 +24,10 @@ from scipy.spatial import cKDTree
 
 try:  # Works both as a package import and when the CLI is run as a script.
     from affine_overlap_matcher import RestrictedTransform, VoxelSpacing
-    from image_registration import ImageTransform, load_image_transform
+    from image_registration import ImageTransform, load_image_transform, resolve_transform_path
 except ImportError:  # pragma: no cover - exercised by package imports
     from matching.affine_overlap_matcher import RestrictedTransform, VoxelSpacing
-    from matching.image_registration import ImageTransform, load_image_transform
+    from matching.image_registration import ImageTransform, load_image_transform, resolve_transform_path
 
 
 ENDPOINT_COLUMNS = [
@@ -467,9 +467,7 @@ def attach_registration_metadata(
     if "transform_path" in output:
         root = Path(match_dir).resolve()
         output["transform_path"] = output["transform_path"].map(
-            lambda value: str((root / str(value)).resolve())
-            if pd.notna(value) and str(value).strip() and not Path(str(value)).is_absolute()
-            else (str(value) if pd.notna(value) else "")
+            lambda value: str(resolve_transform_path(value, root) or "")
         )
     return output
 

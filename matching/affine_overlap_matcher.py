@@ -429,6 +429,11 @@ def build_sparse_overlap_table(
     # Encode each pair as one integer. Neighboring voxels usually share a pair, so
     # counting whole runs leaves far fewer values to sort.
     base = int(labels_b.max()) + 1
+    if (int(labels_a.max()) + 1) * base > np.iinfo(np.int64).max:
+        raise ValueError(
+            f"Mask labels are too large to compare ({labels_a.max()} and {labels_b.max()}); "
+            "renumber the ROIs from 1 first."
+        )
     keys = labels_a * base + labels_b
     run_starts = np.concatenate([[0], np.flatnonzero(keys[1:] != keys[:-1]) + 1])
     run_lengths = np.diff(np.append(run_starts, len(keys)))

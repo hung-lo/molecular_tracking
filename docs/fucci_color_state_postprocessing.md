@@ -26,6 +26,17 @@ modal objective in standardized-red coordinates. The v1 bandwidth is
 the initial MAD is exactly zero and recorded in diagnostics. No epsilon is
 added to the log residual.
 
+The extraction's own OLS fit leaves out extreme green outliers since analysis version
+0.3.2. This modal fit does not: it uses every ratio-valid ROI of the native table, so
+runs from before and after that change are treated the same.
+
+A target session that cannot be fit, for example with fewer than `min_fit_rois` valid
+ROIs, does not stop the run. It keeps its rows with empty scores,
+`fit_status=not_estimable` and the reason, is listed under `warnings` in
+`run_manifest.json`, and is left out of the complete-case PCA. Trajectory eligibility
+counts it as a missing session. Building the Dead reference stays strict and names the
+session, because leaving one out would change the frozen scale.
+
 ## Dead reference and states
 
 For each Dead-control session, the robust spread is
@@ -93,5 +104,11 @@ Every run records the source master/extraction hashes, input table hashes,
 reference JSON hash, fit settings, thresholds, and row counts in
 `run_manifest.json`. Input resolution is structural under the explicit run
 directory, so copied runs do not depend on stale absolute manifest paths.
+State analysis stops if a source table or color-state table changed since it was
+recorded. Observations that failed signal QC never start or support an event.
+
+`--overwrite` only replaces an earlier output of the same tool. Inside a master run,
+color-state output has to be a folder below `postprocess/`. The earlier output stays in
+place until the new one is complete.
 The trajectory/PCA filenames retain `color_z` during this transition, but their
 feature column and public scored coordinate are `eclipse_z`.

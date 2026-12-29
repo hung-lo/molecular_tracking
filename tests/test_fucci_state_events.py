@@ -31,3 +31,14 @@ def test_transition_zones_create_hysteretic_entries_and_retain_repeats() -> None
 def test_low_to_high_is_not_a_middle_entry() -> None:
     events = detect_middle_entry_events(_observations([-2.5, 2.5] + [0] * 6), min_usable_sessions=8)
     assert events.empty
+
+
+def test_failed_observations_neither_start_nor_support_events() -> None:
+    observations = _observations([0, -4, 0, -4])
+    observations["color_state_qc_pass"] = [True, False, False, True]
+    events = detect_middle_entry_events(observations, min_usable_sessions=2)
+    assert events["onset_session_index"].tolist() == [3]
+    assert events["previous_core_session_index"].tolist() == [0]
+    aligned = build_event_aligned_observations(observations, events)
+    assert len(aligned) == 4
+    assert aligned["color_z"].notna().tolist() == [True, False, False, True]

@@ -18,7 +18,7 @@ import pandas as pd
 import tifffile
 
 from audit_state_dependent_tracking_dropout import (
-    _label_boxes, _load_transform, _local_measurement, _source_coordinates,
+    _label_boxes, _load_transform, _local_measurement, _read_registration_qc, _source_coordinates,
     propagate_source_roi,
 )
 
@@ -34,7 +34,7 @@ def enrich(frame: pd.DataFrame, runs: dict[str, str]) -> tuple[pd.DataFrame, dic
     for mouse, mouse_rows in frame.groupby("mouse_id", sort=False):
         matching_dir = Path(runs[mouse]) / "matching"
         transforms = pd.read_csv(matching_dir / "pairwise_transforms.csv")
-        registration = pd.read_csv(matching_dir / "pairwise_registration_qc.csv")
+        registration = _read_registration_qc(matching_dir / "pairwise_registration_qc.csv")
         mouse_rows = mouse_rows.copy()
         for ahead in (1, 2):
             prefix = f"plus{ahead}"

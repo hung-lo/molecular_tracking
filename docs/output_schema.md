@@ -2,8 +2,9 @@
 
 ## Baseline tables
 
-- `pairwise_summary.csv`: one row per matched session pair.
-- `pairwise_transforms.csv`: restricted transform parameters for each pair.
+- `pairwise_summary.csv`: one row per matched session pair. The shift, overlap, `n_seed`, `n_transform_fit` and `xy_`/`z_fallback` columns always describe the mask-only starting alignment. Match counts and `transform_*` columns describe the selected one; its residuals are empty for image registration, which is not fitted to ROI pairs.
+- `pairwise_transforms.csv`: restricted transform parameters for each pair. For image registration this is only an approximation without tilt and local deformation; use the full transform in `registration_transforms/`.
+- `pairwise_registration_qc.csv`: selected registration stage, its QC, and pairs suggested for review. `transform_path` is the path at the time of the run; `resolve_transform_path` in `matching/image_registration.py` finds the file after a run was moved.
 - `pairwise_matches_high.csv`: one-to-one high-confidence pair assignments.
 - `pairwise_matches_balanced.csv`: one-to-one balanced assignments.
 - `tracks_high.csv` and `tracks_balanced.csv`: longitudinal tracks by policy.

@@ -10,7 +10,7 @@ import pandas as pd
 import tifffile
 
 import run_daywise_roi_matching as runner
-from affine_overlap_matcher import AffineOverlapParams, VoxelSpacing
+from affine_overlap_matcher import AffineOverlapParams, PairMatchResult, VoxelSpacing
 from image_registration import ImageTransform
 from image_registration import identity_conflicts
 from run_daywise_roi_matching import _cycle_classified_conflicts, run_daywise_roi_matching
@@ -377,3 +377,85 @@ def test_unusable_red_images_are_reported_per_session(tmp_path: Path) -> None:
         "absent": "red_image_load_error",
     }
     assert runner._prepare_red_image(None, shape, VoxelSpacing())[2] == "red_image_missing"
+
+
+def test_resume_restores_missing_outputs_and_adds_requested_candidates(tmp_path: Path, capsys) -> None:
+    manifest_path = _build_dataset(tmp_path)
+    settings = dict(registration_mode="legacy", skip_qc=True, resume=True)
+    output_dir = run_daywise_roi_matching(manifest_path, tmp_path / "out", **settings)
+    tracks = (output_dir / "tracks_balanced.csv").read_bytes()
+    run_log = (output_dir / "run_log.json").read_bytes()
+
+    run_daywise_roi_matching(manifest_path, output_dir, **settings)
+    assert (output_dir / "run_log.json").read_bytes() == run_log  # complete, so nothing was redone
+
+    (output_dir / "tracks_balanced.csv").unlink()
+    capsys.readouterr()
+    run_daywise_roi_matching(manifest_path, output_dir, **settings)
+    assert "Missing: tracks_balanced.csv" in capsys.readouterr().out
+    assert (output_dir / "tracks_balanced.csv").read_bytes() == tracks
+
+    run_daywise_roi_matching(manifest_path, output_dir, save_candidates=True, **settings)
+    assert (output_dir / "pairwise_candidates.csv").is_file()
+
+
+def test_resume_notices_a_missing_transform_and_accepts_a_moved_run(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(runner, "fit_image_affine", lambda _a, _b, _initial, _step: (
+        ImageTransform(np.eye(3), np.zeros(3), method="image_affine"), {"optimizer_success": True}))
+    monkeypatch.setattr(runner, "image_quality", lambda *_args: _image_quality())
+    manifest_path = _build_image_dataset(tmp_path)
+    settings = dict(registration_mode="image_affine", skip_qc=True, resume=True)
+    first = run_daywise_roi_matching(manifest_path, tmp_path / "first", **settings)
+    moved = tmp_path / "moved"
+    first.rename(moved)
+    run_log = (moved / "run_log.json").read_bytes()
+    run_daywise_roi_matching(manifest_path, moved, **settings)
+    assert (moved / "run_log.json").read_bytes() == run_log
+
+    transform = moved / "registration_transforms" / "pair_0000.npz"
+    transform.unlink()
+    run_daywise_roi_matching(manifest_path, moved, **settings)
+    assert transform.is_file()
+
+
+def _matches(pairs: dict[int, int]) -> pd.DataFrame:
+    return pd.DataFrame(dict(label_a=list(pairs), label_b=list(pairs.values()), dice=.9, distance_um=1.,
+                             area_ratio=1., ambiguity=.1))
+
+
+def test_final_cycle_check_uses_both_neighboring_sessions() -> None:
+    # B-C changed 1->1 to 1->2 and 3->3 to 3->4. A supports the old partner of 1, D the new one of 3.
+    conflicts = identity_conflicts(_matches({1: 1, 3: 3}), _matches({1: 2, 3: 4}))
+    results = {
+        ("A", "B"): SimpleNamespace(balanced_matches=_matches({11: 1})),
+        ("A", "C"): SimpleNamespace(balanced_matches=_matches({11: 1})),
+        ("C", "D"): SimpleNamespace(balanced_matches=_matches({4: 40})),
+        ("B", "D"): SimpleNamespace(balanced_matches=_matches({3: 40})),
+    }
+    check = runner._final_cycle_support
+    assert check(("B", "C"), conflicts, results, ["A", "B", "C", "D"]) == (2, 1, 1)
+    assert check(("B", "C"), conflicts, results, ["B", "C", "D"]) == (1, 0, 1)
+    assert check(("B", "C"), conflicts.iloc[0:0], results, ["A", "B", "C", "D"]) == (0, 0, 0)
+    assert check(("B", "D"), conflicts, results, ["A", "B", "C", "D"]) == (0, 0, 0)
+
+
+def test_registration_qc_flags_an_exempt_alignment_for_review() -> None:
+    old, new = _matches({1: 1}), _matches({1: 2, 3: 3})
+    summary = {"transform_method": "legacy", "transform_residual_median_um": 1.5, "transform_residual_p95_um": 3.0}
+    legacy = PairMatchResult(old, old, old, summary, ImageTransform(np.eye(3), np.zeros(3), method="legacy"))
+    image = runner._registered_pair_result(
+        legacy, new.assign(high_rule=True, balanced_rule=True, score=1.0),
+        ImageTransform(np.eye(3), np.zeros(3)), {1: 0, 3: 0}, {2: 0, 3: 0})
+    # The residual belongs to the mask-only fit, so it must not appear next to "image_affine".
+    assert image.summary["transform_method"] == "image_affine"
+    assert image.summary["transform_residual_median_um"] is None
+    qc = dict(transform_reasons=[], n_anchors=100, strong_candidate_count=200, strong_reassigned_count=30,
+              strong_lost_count=0, strong_retention_pct=70.)
+    bundles = {("A", "B"): {"results": {"legacy": legacy, "image_affine": image}, "qc": {"image_affine": qc},
+                            "conflicts": {"image_affine": identity_conflicts(old, new)}, "baseline_qc": None}}
+    _results, table, _conflicts = runner._select_registration_results(bundles, ["A", "B"], "image_affine", 15.)
+    row = table.iloc[0]
+    assert row["selected_registration_stage"] == "image_affine"
+    assert "strong_identity_disruption_widespread" in row["identity_warnings"]
+    assert bool(row["identity_review_suggested"])
+    assert row["final_cycle_triangles"] == 0

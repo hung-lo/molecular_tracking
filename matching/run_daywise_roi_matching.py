@@ -46,12 +46,15 @@ from image_registration import (
     fit_image_affine,
     fit_smooth_field,
     guard_reasons,
+    identity_change_reasons,
     identity_conflicts,
     identity_guard_reasons,
     image_quality,
     match_transformed_masks,
     prepare_image,
+    resolve_transform_path,
     restricted_transform,
+    TRANSFORM_FOLDER,
 )
 from parallel_tasks import run_tasks
 from result_cache import ResultCache, code_identity
@@ -63,6 +66,26 @@ from roi_track_graph import (
     summarize_track_cycle_metadata,
 )
 
+# Tables every finished run has, in ``output_paths`` order.
+MATCHING_TABLES = (
+    "session_manifest_resolved.csv",
+    "roi_features.csv",
+    "pairwise_summary.csv",
+    "pairwise_transforms.csv",
+    "pairwise_matches_high.csv",
+    "pairwise_matches_balanced.csv",
+    "cycle_consistency_high.csv",
+    "cycle_consistency_balanced.csv",
+    "cycle_edge_checks_high.csv",
+    "cycle_edge_checks_balanced.csv",
+    "track_edges_high.csv",
+    "track_edges_balanced.csv",
+    "tracks_high.csv",
+    "tracks_balanced.csv",
+    "track_length_summary.csv",
+)
+REGISTRATION_TABLES = ("pairwise_registration_qc.csv", "pairwise_registration_identity_conflicts.csv")
+CANDIDATE_TABLE = "pairwise_candidates.csv"
 PAIRWISE_SUMMARY_COLUMNS = [
     "day_a",
     "day_b",
@@ -230,6 +253,12 @@ def _load_mask_stack(mask_path: Path) -> np.ndarray:
 
 
 def _registered_pair_result(legacy, candidates, transform, features_a, features_b):
+    """Build an image stage's result.
+
+    The coarse shift, overlap and seed counts stay those of the mask-only alignment
+    that the image stage started from.
+    """
+
     high = greedy_one_to_one(candidates, "high_rule")
     balanced = greedy_one_to_one(candidates, "balanced_rule")
     summary = dict(legacy.summary)
@@ -239,6 +268,8 @@ def _registered_pair_result(legacy, candidates, transform, features_a, features_
         balanced_frac_smaller=len(balanced)/min(len(features_a),len(features_b)),
         refinement_method=transform.method, transform_method=transform.method,
         transform_fallback_reason=transform.fallback_reason,
+        transform_residual_median_um=transform.residual_median_um,
+        transform_residual_p95_um=transform.residual_p95_um,
     )
     return PairMatchResult(candidates, high, balanced, summary, transform)
 
@@ -523,6 +554,42 @@ def _cycle_classified_conflicts(pair, stage, bundles, ordered_sessions):
     return conflicts, None
 
 
+def _final_cycle_support(pair, conflicts, results, ordered_sessions):
+    """Check changed matches against the finally selected matches of the neighboring sessions.
+
+    The checks before selection use one triangle, and possibly a stage that was not
+    selected in the end. This one uses both triangles around an adjacent pair. Returns
+    how many triangles could be checked, and how many changed matches only the old or
+    only the new partner is consistent with.
+    """
+
+    a, b = pair
+    index = {session:position for position,session in enumerate(ordered_sessions)}
+    if conflicts.empty or index[b] - index[a] != 1:
+        return 0, 0, 0
+    triangles = []
+    if index[b] + 1 < len(ordered_sessions):
+        c = ordered_sessions[index[b]+1]
+        triangles.append(((b,c), (a,c), "ab"))
+    if index[a] > 0:
+        previous = ordered_sessions[index[a]-1]
+        triangles.append(((previous,a), (previous,b), "bc"))
+    checked = 0
+    old = np.zeros(len(conflicts),dtype=bool); new = old.copy()
+    for bridge_pair, direct_pair, role in triangles:
+        if bridge_pair not in results or direct_pair not in results:
+            continue
+        bridge = results[bridge_pair].balanced_matches
+        direct = results[direct_pair].balanced_matches
+        if bridge.empty or direct.empty:
+            continue
+        classified = classify_identity_conflicts(conflicts,bridge,direct,pair_role=role)
+        old |= classified["cycle_support_old"].to_numpy(dtype=bool)
+        new |= classified["cycle_support_new"].to_numpy(dtype=bool)
+        checked += 1
+    return checked, int((old & ~new).sum()), int((new & ~old).sum())
+
+
 def _select_registration_results(bundles, ordered_sessions, registration_mode, smoothing_um):
     selected_results = {}; qc_rows = []; conflict_rows = []
     order = [registration_mode, "image_affine", "legacy"]
@@ -556,6 +623,9 @@ def _select_registration_results(bundles, ordered_sessions, registration_mode, s
         affine = bundle["qc"].get("image_affine",{})
         local = bundle["qc"].get("image_affine_local",{})
         selected_qc = bundle["qc"].get(selected,{})
+        # Non-empty only when a clearly better alignment was exempt from these rules.
+        identity_warnings = identity_change_reasons(
+            selected_qc,bundle["conflicts"].get(selected,pd.DataFrame()))
         qc_rows.append({
             "day_a":pair[0], "day_b":pair[1],
             "requested_registration_mode":registration_mode,
@@ -579,7 +649,16 @@ def _select_registration_results(bundles, ordered_sessions, registration_mode, s
             "strong_retained_count":selected_qc.get("strong_retained_count",0),
             "strong_reassigned_count":selected_qc.get("strong_reassigned_count",0),
             "strong_lost_count":selected_qc.get("strong_lost_count",0),
+            "identity_warnings":";".join(identity_warnings),
         })
+    for row in qc_rows:
+        pair = (row["day_a"],row["day_b"])
+        conflicts = bundles[pair]["conflicts"].get(row["selected_registration_stage"],pd.DataFrame())
+        checked, supports_old, supports_new = _final_cycle_support(
+            pair,conflicts,selected_results,ordered_sessions)
+        row.update(final_cycle_triangles=checked,final_cycle_supports_old=supports_old,
+                   final_cycle_supports_new=supports_new,
+                   identity_review_suggested=bool(row["identity_warnings"]) or supports_old > 0)
     conflicts = pd.concat(conflict_rows,ignore_index=True) if conflict_rows else pd.DataFrame()
     return selected_results,pd.DataFrame(qc_rows),conflicts
 
@@ -699,13 +778,9 @@ def _remove_superseded_outputs(output_dir: Path) -> None:
     the resume check.
     """
 
-    for name in (
-        "run_log.json",
-        "pairwise_registration_qc.csv",
-        "pairwise_registration_identity_conflicts.csv",
-    ):
+    for name in ("run_log.json", *REGISTRATION_TABLES):
         (output_dir / name).unlink(missing_ok=True)
-    for transform_path in (output_dir / "registration_transforms").glob("pair_*.npz"):
+    for transform_path in (output_dir / TRANSFORM_FOLDER).glob("pair_*.npz"):
         transform_path.unlink()
 
 
@@ -749,6 +824,29 @@ def _existing_output_matches(
         return False
     current = existing.get("run_fingerprint")
     return current == expected_fingerprint
+
+
+def _missing_outputs(output_dir: Path, *, registration_mode: str, save_candidates: bool) -> list[str]:
+    """Name the requested files that a finished output directory does not have."""
+
+    names = list(MATCHING_TABLES)
+    if save_candidates:
+        names.append(CANDIDATE_TABLE)
+    if registration_mode != "legacy":
+        names.extend(REGISTRATION_TABLES)
+    missing = [name for name in names if not (output_dir / name).is_file()]
+    if registration_mode != "legacy" and REGISTRATION_TABLES[0] not in missing:
+        try:
+            registration_qc = pd.read_csv(output_dir / REGISTRATION_TABLES[0])
+        except pd.errors.EmptyDataError:  # written for a run without session pairs
+            return missing
+        for row in registration_qc.itertuples(index=False):
+            if row.selected_registration_stage == "legacy":
+                continue
+            path = resolve_transform_path(row.transform_path, output_dir)
+            if path is None or not path.is_file():
+                missing.append(f"transform of {row.day_a} and {row.day_b}")
+    return missing
 
 
 def run_daywise_roi_matching(
@@ -822,12 +920,16 @@ def run_daywise_roi_matching(
 
     if output_dir.exists():
         if resume and _existing_output_matches(output_dir, fingerprint):
-            return output_dir
-        if resume and not _existing_output_matches(output_dir, fingerprint):
+            missing = _missing_outputs(
+                output_dir, registration_mode=registration_mode, save_candidates=save_candidates)
+            if not missing:
+                return output_dir
+            print(f"Existing matching output is incomplete; matching again. Missing: {', '.join(missing)}", flush=True)
+        elif resume:
             raise FileExistsError(
                 f"Existing output directory does not match the requested resume fingerprint: {output_dir}."
             )
-        if not overwrite and not resume:
+        elif not overwrite:
             raise FileExistsError(
                 f"Output directory already exists: {output_dir}. Use --overwrite or --resume."
             )
@@ -976,7 +1078,7 @@ def run_daywise_roi_matching(
     pair_results, registration_qc, registration_conflicts = _select_registration_results(
         pair_bundles, ordered_sessions, registration_mode, registration_smoothing_um,
     )
-    transform_dir = output_dir / "registration_transforms"
+    transform_dir = output_dir / TRANSFORM_FOLDER
     qc_paths = []
     if registration_mode != "legacy":
         transform_dir.mkdir(parents=True, exist_ok=True)
@@ -1058,7 +1160,7 @@ def run_daywise_roi_matching(
 
     if save_candidates:
         candidate_table = pd.concat(candidate_rows, ignore_index=True) if candidate_rows else pd.DataFrame(columns=PAIRWISE_CANDIDATE_COLUMNS)
-        candidate_table.to_csv(output_dir / "pairwise_candidates.csv", index=False)
+        candidate_table.to_csv(output_dir / CANDIDATE_TABLE, index=False)
     pairwise_serialization_seconds = time.perf_counter() - stage_start_seconds
 
     stage_start_seconds = time.perf_counter()
@@ -1196,21 +1298,7 @@ def run_daywise_roi_matching(
             "track_length_summary": int(len(track_length_summary)),
         },
         "output_paths": {
-            "session_manifest_resolved": str(output_dir / "session_manifest_resolved.csv"),
-            "roi_features": str(output_dir / "roi_features.csv"),
-            "pairwise_summary": str(output_dir / "pairwise_summary.csv"),
-            "pairwise_transforms": str(output_dir / "pairwise_transforms.csv"),
-            "pairwise_matches_high": str(output_dir / "pairwise_matches_high.csv"),
-            "pairwise_matches_balanced": str(output_dir / "pairwise_matches_balanced.csv"),
-            "cycle_consistency_high": str(output_dir / "cycle_consistency_high.csv"),
-            "cycle_consistency_balanced": str(output_dir / "cycle_consistency_balanced.csv"),
-            "cycle_edge_checks_high": str(output_dir / "cycle_edge_checks_high.csv"),
-            "cycle_edge_checks_balanced": str(output_dir / "cycle_edge_checks_balanced.csv"),
-            "track_edges_high": str(output_dir / "track_edges_high.csv"),
-            "track_edges_balanced": str(output_dir / "track_edges_balanced.csv"),
-            "tracks_high": str(output_dir / "tracks_high.csv"),
-            "tracks_balanced": str(output_dir / "tracks_balanced.csv"),
-            "track_length_summary": str(output_dir / "track_length_summary.csv"),
+            **{Path(name).stem: str(output_dir / name) for name in MATCHING_TABLES},
             "qc_dir": str(qc_output_path),
         },
         "warnings": warnings,

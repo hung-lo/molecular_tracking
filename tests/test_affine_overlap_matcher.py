@@ -197,3 +197,10 @@ def test_match_pair_small_masks_returns_summary() -> None:
     assert result.summary["n_high"] >= 1
     assert result.summary["n_balanced"] >= 1
     assert result.summary["transform_method"] == "translation_only"
+
+
+def test_overlap_rejects_labels_too_large_to_pair() -> None:
+    labels = np.array([[[0, 4_000_000_000, 4_000_000_001]]], dtype=np.uint32)
+    areas = pd.Series({4_000_000_000: 1, 4_000_000_001: 1})
+    with pytest.raises(ValueError, match="renumber"):
+        build_sparse_overlap_table(labels, labels, np.zeros(3), areas, areas)

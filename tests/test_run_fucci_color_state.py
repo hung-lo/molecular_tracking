@@ -184,3 +184,53 @@ def test_state_analysis_leaves_geometry_failures_out_of_events(tmp_path: Path) -
     run_color_state(root, reference, overwrite=True)
     run_state_analysis(output, event_min_sessions=2)
     assert pd.read_csv(output / "events/color_state_entry_events.csv")["onset_session_id"].tolist() == ["s2"]
+
+
+@pytest.mark.parametrize("failed_sessions, onsets", [([1], ["s2"]), ([1, 2], []), ([0, 1, 2], [])])
+def test_state_analysis_saves_events_when_no_track_is_complete(tmp_path: Path, failed_sessions: list[int], onsets: list[str]) -> None:
+    root, reference = _master_run(tmp_path)
+    run_color_state(root, reference)
+    output = root / "postprocess/fucci_color_state"
+    run_state_analysis(output, event_min_sessions=2)
+    figures = [output / "plots/pca_pc1_pc2.png", output / "plots/pca_loadings_vs_elapsed_days.png"]
+    assert all(path.is_file() for path in figures)
+    assert json.loads((output / "pca/color_z_pca_run_log.json").read_text())["status"] == "completed"
+
+    # Rerun only the state analysis, so the figures of the first analysis are still there.
+    scored_path = output / "normalization/matched_roi_color_state_all_observed.csv"
+    scored = pd.read_csv(scored_path)
+    scored["geometry_qc_pass"] = ~scored["session_index"].isin(failed_sessions)
+    scored.to_csv(scored_path, index=False)
+    manifest_path = output / "run_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop("output_table_sha256")
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.warns(RuntimeWarning, match="PCA skipped: no track has a usable score in all 3 fitted sessions"):
+        log = run_state_analysis(output, event_min_sessions=2, overwrite=True)
+
+    assert log["pca"]["status"] == "skipped"
+    assert log["row_counts"]["complete_cases"] == 0
+    assert [path.name for path in (output / "pca").iterdir()] == ["color_z_pca_run_log.json"]
+    assert not any(path.exists() for path in figures)
+    assert pd.read_csv(output / "events/color_state_entry_events.csv")["onset_session_id"].tolist() == onsets
+    assert (output / "events/middle_to_low_event_summary.csv").is_file()
+    assert (output / "plots/middle_to_low_event_triggered_color_z.png").is_file()
+
+
+def test_state_analysis_skips_pca_when_no_session_could_be_fitted(tmp_path: Path) -> None:
+    root, reference = _master_run(tmp_path)
+    run_color_state(root, reference)
+    output = root / "postprocess/fucci_color_state"
+    for name, columns in (("color_state_session_fits.csv", ["modal_slope"]), ("matched_roi_color_state_all_observed.csv", ["eclipse_z", "color_z"])):
+        path = output / "normalization" / name
+        table = pd.read_csv(path)
+        table[[column for column in columns if column in table]] = float("nan")
+        table.to_csv(path, index=False)
+    manifest_path = output / "run_manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest.pop("output_table_sha256")
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.warns(RuntimeWarning, match="PCA skipped"):
+        log = run_state_analysis(output, event_min_sessions=2)
+    assert log["row_counts"]["complete_cases"] == 0
+    assert log["row_counts"]["entry_events"] == 0

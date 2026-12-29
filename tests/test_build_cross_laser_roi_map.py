@@ -17,6 +17,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 from build_cross_laser_roi_map import (
+    _prepare_run_dir,
     _session_summary,
     discover_canonical_session_pairs,
     run_cross_laser_roi_map,
@@ -223,3 +224,26 @@ def test_noncanonical_catalog_row_cannot_form_a_pair(tmp_path: Path) -> None:
     _write_catalog(derivatives, [primary, optional])
     with pytest.raises(ValueError, match="No canonical paired"):
         discover_canonical_session_pairs(load_project_config(config_path), mouse_id="mouse_1")
+
+
+def test_overwrite_only_replaces_an_earlier_cross_laser_run(tmp_path: Path) -> None:
+    config_path, _, derivatives = _project(tmp_path)
+    config = load_project_config(config_path)
+    root = derivatives / "mouse_1" / "cross_laser" / "920_to_1050" / "runs"
+    unrelated = root / "notes"
+    unrelated.mkdir(parents=True)
+    (unrelated / "keep.csv").write_text("mine")
+    for run_name in (".", "..", "a/../..", "/tmp"):
+        with pytest.raises(ValueError, match="plain folder name"):
+            _prepare_run_dir(config, mouse_id="mouse_1", run_name=run_name, output_root=None, overwrite=True)
+    with pytest.raises(ValueError, match="does not look like an earlier cross-laser run"):
+        _prepare_run_dir(config, mouse_id="mouse_1", run_name="notes", output_root=None, overwrite=True)
+    (root / "link").symlink_to(unrelated, target_is_directory=True)
+    with pytest.raises(ValueError, match="is a link"):
+        _prepare_run_dir(config, mouse_id="mouse_1", run_name="link", output_root=None, overwrite=True)
+    assert (unrelated / "keep.csv").read_text() == "mine"
+
+    interrupted = _prepare_run_dir(config, mouse_id="mouse_1", run_name="run", output_root=None, overwrite=False)
+    (interrupted / "old.csv").write_text("old")
+    assert _prepare_run_dir(config, mouse_id="mouse_1", run_name="run", output_root=None, overwrite=True) == interrupted
+    assert not (interrupted / "old.csv").exists()

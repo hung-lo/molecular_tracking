@@ -6,7 +6,6 @@ from datetime import datetime, timezone
 import importlib.metadata
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from typing import Any
@@ -15,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 from fucci_color_state import MODAL_BANDWIDTH_SCALE, MODAL_METHOD, STATE_THRESHOLDS, fit_session_modal_fits, robust_sd_mad
-from fucci_run_io import file_sha256, is_filesystem_root, require_replaceable_output, resolve_fucci_master_run
+from fucci_run_io import file_sha256, is_filesystem_root, read_session_table, require_replaceable_output, resolve_fucci_master_run, staged_output
 from plotting.fucci_color_state_plots import plot_dead_reference_residuals, plot_dead_reference_robust_sd
 
 
@@ -66,17 +65,23 @@ def _package_versions() -> dict[str, str]:
     return versions
 
 
-def _prepare_output(output_dir: Path, overwrite: bool) -> None:
+def _require_replaceable(output_dir: Path, overwrite: bool) -> None:
     if output_dir.exists():
         if not overwrite:
             raise FileExistsError(f"Reference output already exists: {output_dir}; use --overwrite")
         require_replaceable_output(output_dir, REFERENCE_NAME, "schema_version", REFERENCE_SCHEMA_VERSION)
-        for child in output_dir.iterdir():
-            if child.is_dir():
-                shutil.rmtree(child)
-            else:
-                child.unlink()
-    output_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _require_distinct_sessions(inputs: list[Any]) -> None:
+    """Refuse runs that share a session; it would count more than once in the reference."""
+
+    runs_by_session: dict[tuple[str, str], list[str]] = {}
+    for item in inputs:
+        for session_id in item.session_ids:
+            runs_by_session.setdefault((item.mouse_id, session_id), []).append(str(item.run_dir))
+    for (mouse_id, session_id), runs in runs_by_session.items():
+        if len(runs) > 1:
+            raise ValueError(f"Session {session_id} of {mouse_id} is in more than one reference run: {', '.join(runs)}")
 
 
 def _validate_reference_output(output_dir: Path, inputs: list[Any]) -> None:
@@ -110,13 +115,15 @@ def build_dead_reference(
     mouse_ids = {item.mouse_id for item in inputs}
     if len(mouse_ids) < 2 and not allow_single_reference_mouse:
         raise ValueError("Reference runs must contain at least two control mice")
+    _require_distinct_sessions(inputs)
     output = Path(output_dir).expanduser().resolve()
     _validate_reference_output(output, inputs)
+    _require_replaceable(output, overwrite)
 
     session_tables: list[pd.DataFrame] = []
     run_records: list[dict[str, Any]] = []
     for item in inputs:
-        population = pd.read_csv(item.session_population_path)
+        population = read_session_table(item.session_population_path)
         fits = fit_session_modal_fits(
             population,
             min_fit_rois=min_fit_rois,
@@ -144,7 +151,7 @@ def build_dead_reference(
 
     centered_residuals: list[np.ndarray] = []
     for item in inputs:
-        population = pd.read_csv(item.session_population_path)
+        population = read_session_table(item.session_population_path)
         fit_table = sessions.loc[sessions["run_dir"].eq(str(item.run_dir))]
         for session_id, group in population.groupby(population["session_id"].astype(str), sort=False):
             fit = fit_table.loc[fit_table["session_id"].astype(str).eq(session_id)].iloc[0]
@@ -158,56 +165,56 @@ def build_dead_reference(
     pooled_centered_sd = robust_sd_mad(np.concatenate(centered_residuals)) if centered_residuals else np.nan
 
     sessions = sessions.sort_values(["mouse_id", "session_index"]).reset_index(drop=True)
-    _prepare_output(output, overwrite)
-    sessions.to_csv(output / "fucci_dead_reference_sessions.csv", index=False)
-    mice.to_csv(output / "fucci_dead_reference_mice.csv", index=False)
-    plot_dead_reference_robust_sd(sessions, output / "plots/dead_reference_robust_sd_by_session.png")
-    plot_dead_reference_residuals(sessions, output / "plots/dead_reference_residual_distributions.png")
+    with staged_output(output) as staging:
+        sessions.to_csv(staging / "fucci_dead_reference_sessions.csv", index=False)
+        mice.to_csv(staging / "fucci_dead_reference_mice.csv", index=False)
+        plot_dead_reference_robust_sd(sessions, staging / "plots/dead_reference_robust_sd_by_session.png")
+        plot_dead_reference_residuals(sessions, staging / "plots/dead_reference_residual_distributions.png")
 
-    reference = {
-        "schema_version": REFERENCE_SCHEMA_VERSION,
-        "created_utc": datetime.now(timezone.utc).isoformat(),
-        "fit": {
-            "method": MODAL_METHOD,
-            "bandwidth_scale": float(modal_bandwidth_scale),
-            "min_fit_rois": int(min_fit_rois),
-            "predictor": "red",
-            "response": "green",
-            "fit_population": "all_ratio_valid_native_session_rois",
-            "intercept": True,
-            "optimizer": "Nelder-Mead",
-        },
-        "residual": {"formula": "log2(green / predicted_green)", "epsilon": 0},
-        "spread": {
-            "estimator": "1.4826 * MAD",
-            "per_mouse_aggregation": "median_of_session_robust_sd",
-            "across_mouse_aggregation": "arithmetic_mean_equal_mouse_weight",
-            "reference_robust_sd_log2": reference_sd,
-            "median_all_session_robust_sd_log2": float(sessions["residual_robust_sd_log2"].median()),
-            "mean_all_session_robust_sd_log2": float(sessions["residual_robust_sd_log2"].mean()),
-            "pooled_session_centered_residual_robust_sd_log2": float(pooled_centered_sd),
-            "n_reference_mice": int(len(mice)),
-            "n_reference_sessions": int(len(sessions)),
-        },
-        "state_thresholds_z": STATE_THRESHOLDS,
-        "reference_runs": run_records,
-        "input_hashes": {record["run_dir"]: record["input_hashes"] for record in run_records},
-        "git_commit": _git_commit(),
-        "python_version": sys.version,
-        "package_versions": _package_versions(),
-    }
-    (output / REFERENCE_NAME).write_text(
-        json.dumps(reference, indent=2, sort_keys=True), encoding="utf-8"
-    )
-    summary = [
-        "# Fucci-Dead Color Reference",
-        "",
-        f"- Schema: `{REFERENCE_SCHEMA_VERSION}`",
-        f"- Reference robust SD: `{reference_sd:.8g}` log2 units",
-        f"- Reference mice: `{', '.join(sorted(mouse_ids))}`",
-        f"- Sessions: `{len(sessions)}`",
-        "- Fit population: all ratio-valid native session ROIs.",
-        "- Target scores must use this frozen denominator without target re-scaling.",
-    ]
-    (output / "SUMMARY.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
+        reference = {
+            "schema_version": REFERENCE_SCHEMA_VERSION,
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "fit": {
+                "method": MODAL_METHOD,
+                "bandwidth_scale": float(modal_bandwidth_scale),
+                "min_fit_rois": int(min_fit_rois),
+                "predictor": "red",
+                "response": "green",
+                "fit_population": "all_ratio_valid_native_session_rois",
+                "intercept": True,
+                "optimizer": "Nelder-Mead",
+            },
+            "residual": {"formula": "log2(green / predicted_green)", "epsilon": 0},
+            "spread": {
+                "estimator": "1.4826 * MAD",
+                "per_mouse_aggregation": "median_of_session_robust_sd",
+                "across_mouse_aggregation": "arithmetic_mean_equal_mouse_weight",
+                "reference_robust_sd_log2": reference_sd,
+                "median_all_session_robust_sd_log2": float(sessions["residual_robust_sd_log2"].median()),
+                "mean_all_session_robust_sd_log2": float(sessions["residual_robust_sd_log2"].mean()),
+                "pooled_session_centered_residual_robust_sd_log2": float(pooled_centered_sd),
+                "n_reference_mice": int(len(mice)),
+                "n_reference_sessions": int(len(sessions)),
+            },
+            "state_thresholds_z": STATE_THRESHOLDS,
+            "reference_runs": run_records,
+            "input_hashes": {record["run_dir"]: record["input_hashes"] for record in run_records},
+            "git_commit": _git_commit(),
+            "python_version": sys.version,
+            "package_versions": _package_versions(),
+        }
+        (staging / REFERENCE_NAME).write_text(
+            json.dumps(reference, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        summary = [
+            "# Fucci-Dead Color Reference",
+            "",
+            f"- Schema: `{REFERENCE_SCHEMA_VERSION}`",
+            f"- Reference robust SD: `{reference_sd:.8g}` log2 units",
+            f"- Reference mice: `{', '.join(sorted(mouse_ids))}`",
+            f"- Sessions: `{len(sessions)}`",
+            "- Fit population: all ratio-valid native session ROIs.",
+            "- Target scores must use this frozen denominator without target re-scaling.",
+        ]
+        (staging / "SUMMARY.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
     return reference

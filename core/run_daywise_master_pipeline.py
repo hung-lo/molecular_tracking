@@ -69,6 +69,7 @@ from run_daywise_graph_matching import record_matching_qc, run_daywise_graph_mat
 from run_daywise_matched_roi_pipeline import (
     DaywiseMatchedPipelineConfig,
     hash_session_inputs,
+    session_manifest_matches,
     run_daywise_matched_roi_pipeline,
 )
 from run_daywise_roi_matching import validate_matching_settings
@@ -79,7 +80,12 @@ from session_manifest import SessionRecord, load_session_manifest, validate_mani
 
 
 MASTER_RUNNER_VERSION = "daywise_master_graph_affine_consensus_v2"
-MIN_REUSABLE_EXTRACTION_VERSION = (0, 3, 3)
+MIN_REUSABLE_EXTRACTION_VERSION = (0, 3, 4)
+# Any of these shows that a folder was written by this pipeline, even if it was interrupted.
+RUN_MARKERS = (
+    "run_manifest.json", "session_selection.json", "acquisition_settings_qc.json",
+    "matching/run_log.json", "matching/session_manifest_resolved.csv",
+)
 AGREEMENT_COLUMNS = [
     "track_match_source",
     "n_accepted_graph_edges",
@@ -338,11 +344,6 @@ def _edge_key_frame(frame: pd.DataFrame) -> pd.MultiIndex:
     return pd.MultiIndex.from_frame(normalized)
 
 
-def _manifest_metadata(manifest_path: Path) -> dict[str, Any]:
-    records = load_session_manifest(manifest_path)
-    return _records_metadata(records)
-
-
 def _default_run_name(
     dataset_dir: Path,
     manifest_meta: dict[str, Any],
@@ -405,46 +406,58 @@ def _validate_run_inputs(
     )
     extraction_config.segmentation_qc()
     extraction_config.trajectory_eligibility()
+    if not math.isfinite(float(config.epsilon)) or float(config.epsilon) <= 0:
+        raise ValueError("epsilon must be finite and positive")
+    for name in ("green_dark", "red_dark"):
+        if not math.isfinite(float(getattr(config, name))):
+            raise ValueError(f"{name} must be finite")
+    for name in ("top_n", "plot_columns"):
+        if int(getattr(config, name)) < 1:
+            raise ValueError(f"{name} must be at least 1")
     # Subsets are reindexed from zero when their effective manifest is written.
     validate_manifest_for_intensity(
         [replace(record, session_index=index) for index, record in enumerate(selected_records)]
     )
 
 
-def _prepare_run_directory(
-    config: MasterPipelineConfig,
-    *,
-    manifest_meta: dict[str, Any] | None = None,
-    selection: SessionSelection | None = None,
-) -> tuple[Path, Path, Path, Path]:
-    dataset_dir = resolve_dataset_dir(config.dataset)
-    analysis_dir = get_dataset_analysis_dir(config.dataset)
+def _run_directory(
+    config: MasterPipelineConfig, manifest_meta: dict[str, Any], selection: SessionSelection
+) -> Path:
     output_root = (
         Path(config.output_root).expanduser().resolve()
         if config.output_root
-        else analysis_dir / "daywise_master_runs"
+        else get_dataset_analysis_dir(config.dataset) / "daywise_master_runs"
     )
-    if manifest_meta is None:
-        manifest_meta = _manifest_metadata(Path(config.manifest).expanduser().resolve())
-    if selection is None:
-        selection = _parse_session_selection(config.sessions)
-    run_name = _safe_name(
-        config.run_name or _default_run_name(dataset_dir, manifest_meta, selection, config.registration_mode)
-    )
-    run_dir = output_root / run_name
+    default_name = _default_run_name(
+        resolve_dataset_dir(config.dataset), manifest_meta, selection, config.registration_mode)
+    return output_root / _safe_name(config.run_name or default_name)
 
-    if run_dir.exists() and config.overwrite:
-        shutil.rmtree(run_dir)
-    elif run_dir.exists() and not config.resume:
-        raise FileExistsError(
-            f"Run directory already exists: {run_dir}. Use --resume or --overwrite."
+
+def _check_run_directory(config: MasterPipelineConfig, run_dir: Path, input_paths: list[Path]) -> None:
+    """Refuse to reuse or replace a folder that is not a run, or that holds this run's inputs."""
+
+    if not run_dir.exists() and not run_dir.is_symlink():
+        return
+    if not config.overwrite:
+        if not config.resume:
+            raise FileExistsError(
+                f"Run directory already exists: {run_dir}. Use --resume or --overwrite."
+            )
+        return
+    if run_dir.is_symlink() or not run_dir.is_dir():
+        raise ValueError(f"Refusing to overwrite {run_dir}: it is not a plain folder.")
+    location = run_dir.resolve()
+    inside = sorted({str(path) for path in input_paths if path.resolve().is_relative_to(location)})
+    if inside:
+        raise ValueError(
+            f"Refusing to overwrite {run_dir}: it holds inputs of this run ({', '.join(inside[:3])}). "
+            "Choose another --run-name or --output-root."
         )
-
-    run_dir.mkdir(parents=True, exist_ok=True)
-    match_dir = run_dir / "matching"
-    extraction_dir = run_dir / "extraction"
-    plots_dir = run_dir / "plots"
-    return run_dir, match_dir, extraction_dir, plots_dir
+    if any(run_dir.iterdir()) and not any((run_dir / name).is_file() for name in RUN_MARKERS):
+        raise ValueError(
+            f"Refusing to overwrite {run_dir}: it does not look like an earlier run of this pipeline "
+            f"(none of {', '.join(RUN_MARKERS)}). Choose another --run-name or remove it yourself."
+        )
 
 
 def _selected_manifest_csv_bytes(selected_records: list[SessionRecord]) -> bytes:
@@ -525,6 +538,12 @@ def _has_files(run_dir: Path) -> bool:
 
 def _has_current_extraction(extraction_dir: Path) -> bool:
     required = [
+        "session_manifest_resolved.csv",
+        "matched_roi_intensity_results_raw.csv",
+        "matched_roi_geometry_qc_long.csv",
+        "matched_track_qc_summary.csv",
+        "matched_roi_log_ratio_metrics_all_observed.csv",
+        "matched_roi_trajectory_observations_eligible.csv",
         "matched_session_population_roi_metrics.csv",
         "matched_session_population_signal_qc_summary.csv",
         "matched_daywise_green_red_linear_fit_summary.csv",
@@ -544,7 +563,11 @@ def _has_current_extraction(extraction_dir: Path) -> bool:
     try:
         payload = json.loads(log_path.read_text(encoding="utf-8"))
         version = tuple(int(part) for part in str(payload.get("analysis_version", "0.0.0")).split(".")[:3])
+        recorded = [Path(path).name for path in (payload.get("output_paths") or {}).values()]
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
+        return False
+    # Everything the extraction recorded writing; one entry is a status, not a file.
+    if any("." in name and not (extraction_dir / name).is_file() for name in recorded):
         return False
     return version >= MIN_REUSABLE_EXTRACTION_VERSION and payload.get("normalization", {}).get("population") == FIT_POPULATION_NAME
 
@@ -636,6 +659,13 @@ def _extraction_reuse_blockers(
     }
     if payload.get("match_tracks_sha256") != expected_tracks:
         blockers.append("matched tracks")
+    # Volumes and positions of the ROIs, which also depend on the voxel spacing.
+    if payload.get("match_roi_features_sha256") != file_sha256(Path(expected_config.match_dir) / "roi_features.csv"):
+        blockers.append("matched ROI features")
+    if not session_manifest_matches(
+        extraction_dir / "session_manifest_resolved.csv", load_session_manifest(expected_config.manifest)
+    ):
+        blockers.append("session manifest")
     if blockers:
         return blockers
     measured = payload.get("input_sha256")
@@ -869,6 +899,8 @@ def _replace_path_strings(value: Any, old_root: str, new_root: str) -> Any:
 
 def _relocate_extraction_output(source_dir: Path, destination_dir: Path) -> Path:
     source_dir = source_dir.resolve()
+    if destination_dir.is_symlink():
+        destination_dir.unlink()  # only the link; what it points to is not ours to delete
     destination_dir = destination_dir.resolve()
     if source_dir == destination_dir:
         return destination_dir
@@ -933,11 +965,22 @@ def _annotate_csv(task: tuple[Path, pd.DataFrame]) -> str | None:
     return csv_path.name
 
 
+def _extraction_tables(extraction_dir: Path) -> list[Path]:
+    """The tables the extraction wrote; any other CSV in the folder is the user's."""
+
+    log_path = extraction_dir / "run_log.json"
+    recorded = json.loads(log_path.read_text(encoding="utf-8")).get("output_tables") if log_path.is_file() else None
+    return [
+        path for path in sorted(extraction_dir.glob("*.csv"))
+        if recorded is None or path.name in recorded
+    ]
+
+
 def annotate_extraction_outputs(
     extraction_dir: Path, tracks_path: Path, *, workers: int = 1
 ) -> dict[str, Any]:
     metadata = _agreement_metadata(tracks_path)
-    csv_paths = sorted(extraction_dir.glob("*.csv"))
+    csv_paths = _extraction_tables(extraction_dir)
     names = run_tasks(_annotate_csv, [(path, metadata) for path in csv_paths], workers)
     annotated_files = [name for name in names if name is not None]
 
@@ -1292,31 +1335,10 @@ def run_master_pipeline(config: MasterPipelineConfig) -> Path:
                 cleanup()
 
 
-def _run_master_pipeline(config: MasterPipelineConfig, cleanups: list[Callable[[], None]]) -> Path:
-    for name, value in (("xy_um_per_px", config.xy_um_per_px), ("z_um_per_plane", config.z_um_per_plane)):
-        if not math.isfinite(float(value)) or float(value) <= 0:
-            raise ValueError(f"{name} must be finite and positive")
-    render_z_radius = _effective_render_z_radius(config)
-    if render_z_radius < 0:
-        setting_name = "render_z_radius" if int(config.render_z_radius) != 0 else "ranked_roi_z_radius"
-        raise ValueError(f"{setting_name} must be at least 0")
-    start_seconds = time.perf_counter()
-    run_started_local = datetime.now().astimezone().isoformat()
-    stage_durations_seconds: dict[str, float] = {}
-    source_manifest_path = Path(config.manifest).expanduser().resolve()
-    dataset_dir = resolve_dataset_dir(config.dataset)
-    source_records = load_session_manifest(source_manifest_path, check_paths=False)
-    source_meta = _records_metadata(source_records)
-    selection = _parse_session_selection(config.sessions)
-    selected_records = _select_session_records(source_records, selection)
-    _validate_selected_plan_ready(source_manifest_path, selected_records)
-    selected_meta = _records_metadata(selected_records)
-    extraction_config = _extraction_config(config, dataset_dir)
-    if config.overwrite or not config.resume:
-        _validate_run_inputs(config, extraction_config, selected_records)
-    run_dir, match_dir, extraction_dir, plots_dir = _prepare_run_directory(
-        config, manifest_meta=selected_meta, selection=selection
-    )
+def _acquisition_settings_checks(
+    config: MasterPipelineConfig, selected_records: list[SessionRecord]
+) -> tuple[list[dict[str, Any]] | None, pd.DataFrame, dict[str, Any]]:
+    """Check the recorded settings without writing anything; rows are ``None`` outside a project."""
 
     if config.mode == "project":
         qc_rows = list(config.acquisition_settings_rows)
@@ -1340,9 +1362,6 @@ def _run_master_pipeline(config: MasterPipelineConfig, cleanups: list[Callable[[
             (config.project_provenance or {}).get("selected_acquisition_ids"),
         )
         qc_table, table_qc = acquisition_settings_qc_table(qc_rows)
-        qc_table.to_csv(run_dir / "acquisition_settings_qc.csv", index=False)
-        # This writes only derived QC artifacts under the run directory.
-        write_acquisition_settings_qc_artifacts(qc_rows, run_dir)
         acquisition_table, consistency_qc = acquisition_settings_qc(
             qc_rows,
             [str(record.session_id) for record in selected_records],
@@ -1378,62 +1397,94 @@ def _run_master_pipeline(config: MasterPipelineConfig, cleanups: list[Callable[[
             "selection": selection_qc,
             "consistency": consistency_qc,
         }
-        for failed in acquisition_qc.get("failed_sessions", []):
-            _log(start_seconds, f"[QC SKIP] session={failed['session_id']} reason={failed['reason']}")
-        acquisition_table.to_csv(run_dir / "acquisition_settings_by_session.csv", index=False)
-        _write_json(run_dir / "acquisition_settings_qc.json", acquisition_qc)
         if config.require_acquisition_settings_consistent and consistency_qc["changed_required_fields"]:
             raise ValueError("Required acquisition settings changed across selected sessions: " + ", ".join(consistency_qc["changed_required_fields"]))
-    else:
-        acquisition_table, acquisition_qc = acquisition_settings_qc([], [], 1050)
-        acquisition_table.to_csv(run_dir / "acquisition_settings_by_session.csv", index=False)
-        _write_json(run_dir / "acquisition_settings_qc.json", acquisition_qc)
+        return qc_rows, acquisition_table, acquisition_qc
+    acquisition_table, acquisition_qc = acquisition_settings_qc([], [], 1050)
+    return None, acquisition_table, acquisition_qc
 
+
+def _write_acquisition_settings_checks(
+    run_dir: Path, qc_rows: list[dict[str, Any]] | None, by_session: pd.DataFrame, summary: dict[str, Any]
+) -> None:
+    if qc_rows is not None:
+        write_acquisition_settings_qc_artifacts(qc_rows, run_dir)
+    by_session.to_csv(run_dir / "acquisition_settings_by_session.csv", index=False)
+    _write_json(run_dir / "acquisition_settings_qc.json", summary)
+
+
+def _run_master_pipeline(config: MasterPipelineConfig, cleanups: list[Callable[[], None]]) -> Path:
+    for name, value in (("xy_um_per_px", config.xy_um_per_px), ("z_um_per_plane", config.z_um_per_plane)):
+        if not math.isfinite(float(value)) or float(value) <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    render_z_radius = _effective_render_z_radius(config)
+    if render_z_radius < 0:
+        setting_name = "render_z_radius" if int(config.render_z_radius) != 0 else "ranked_roi_z_radius"
+        raise ValueError(f"{setting_name} must be at least 0")
+    start_seconds = time.perf_counter()
+    run_started_local = datetime.now().astimezone().isoformat()
+    stage_durations_seconds: dict[str, float] = {}
+    source_manifest_path = Path(config.manifest).expanduser().resolve()
+    dataset_dir = resolve_dataset_dir(config.dataset)
+    source_records = load_session_manifest(source_manifest_path, check_paths=False)
+    source_meta = _records_metadata(source_records)
+    selection = _parse_session_selection(config.sessions)
+    selected_records = _select_session_records(source_records, selection)
+    _validate_selected_plan_ready(source_manifest_path, selected_records)
+    selected_meta = _records_metadata(selected_records)
+    extraction_config = _extraction_config(config, dataset_dir)
+    if config.overwrite or not config.resume:
+        _validate_run_inputs(config, extraction_config, selected_records)
+    run_dir = _run_directory(config, selected_meta, selection)
+    match_dir, extraction_dir, plots_dir = (run_dir / name for name in ("matching", "extraction", "plots"))
+    provenance_inputs = [
+        (config.project_provenance or {}).get(key) for key in ("source_catalog_path", "manifest_metadata_path")
+    ]
+    _check_run_directory(config, run_dir, [
+        dataset_dir,
+        source_manifest_path,
+        *(Path(path) for path in provenance_inputs if path),
+        *(path for record in source_records
+          for path in (record.mask_path, record.red_image_path, record.green_image_path) if path is not None),
+    ])
+
+    # Every check comes before the first change, so a refused run leaves the earlier one alone.
+    acquisition_rows, acquisition_table, acquisition_qc = _acquisition_settings_checks(config, selected_records)
     source_manifest_sha256 = file_sha256(source_manifest_path)
-    selected_manifest_path = run_dir / "selected_session_manifest.csv"
     if selection.mode == "all":
         effective_manifest_path = source_manifest_path
         effective_manifest_sha256 = source_manifest_sha256
-        selection_provenance = _session_selection_provenance(
-            selection, source_records, selected_records, effective_manifest_sha256
-        )
-        # Legacy all-session runs predate session_selection.json. Preserve their
-        # existing resume behavior, but validate the artifact whenever present.
-        if config.resume and (run_dir / "session_selection.json").exists():
-            _verify_resume_session_selection(
-                run_dir,
-                expected_selection=selection_provenance,
-                effective_manifest_path=effective_manifest_path,
-                expected_manifest_sha256=effective_manifest_sha256,
-            )
     else:
-        selected_manifest_bytes = _selected_manifest_csv_bytes(selected_records)
-        expected_manifest_sha256 = _sha256_bytes(selected_manifest_bytes)
-        effective_manifest_path = selected_manifest_path
-        if config.resume:
-            _verify_resume_session_selection(
-                run_dir,
-                expected_selection=_session_selection_provenance(
-                    selection, source_records, selected_records, expected_manifest_sha256
-                ),
-                effective_manifest_path=effective_manifest_path,
-                expected_manifest_sha256=expected_manifest_sha256,
-            )
+        effective_manifest_path = run_dir / "selected_session_manifest.csv"
+        effective_manifest_sha256 = _sha256_bytes(_selected_manifest_csv_bytes(selected_records))
+    selection_provenance = _session_selection_provenance(
+        selection, source_records, selected_records, effective_manifest_sha256
+    )
+    # Legacy all-session runs predate session_selection.json. Preserve their
+    # existing resume behavior, but validate the artifact whenever present.
+    if config.resume and (selection.mode != "all" or (run_dir / "session_selection.json").exists()):
+        _verify_resume_session_selection(
+            run_dir,
+            expected_selection=selection_provenance,
+            effective_manifest_path=effective_manifest_path,
+            expected_manifest_sha256=effective_manifest_sha256,
+        )
+
+    if config.overwrite and run_dir.exists():
+        shutil.rmtree(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    if selection.mode != "all":
         if not effective_manifest_path.exists():
             _write_selected_session_manifest(effective_manifest_path, selected_records)
         # This is intentionally before matching so path and reindexing errors are
         # reported without starting an expensive downstream stage.
         load_session_manifest(effective_manifest_path)
-        effective_manifest_sha256 = file_sha256(effective_manifest_path)
-        if effective_manifest_sha256 != expected_manifest_sha256:
-            raise ValueError(
-                f"Effective manifest has unexpected contents: {effective_manifest_path}"
-            )
-        selection_provenance = _session_selection_provenance(
-            selection, source_records, selected_records, effective_manifest_sha256
-        )
         if not (config.resume and (run_dir / "session_selection.json").exists()):
             _write_json(run_dir / "session_selection.json", selection_provenance)
+    for failed in acquisition_qc.get("failed_sessions", []):
+        _log(start_seconds, f"[QC SKIP] session={failed['session_id']} reason={failed['reason']}")
+    if not config.resume:
+        _write_acquisition_settings_checks(run_dir, acquisition_rows, acquisition_table, acquisition_qc)
 
     manifest_meta = selected_meta
     _log(start_seconds, f"Master run directory: {run_dir}")
@@ -1541,6 +1592,9 @@ def _run_master_pipeline(config: MasterPipelineConfig, cleanups: list[Callable[[
         cache_dir=match_cache_dir,
         qc_starter=start_matching_qc,
     )
+
+    if config.resume:  # only now is it certain that the saved run fits these settings
+        _write_acquisition_settings_checks(run_dir, acquisition_rows, acquisition_table, acquisition_qc)
 
     agreement_stage_start = time.perf_counter()
     _log(start_seconds, "Annotating graph tracks by agreement with balanced affine matches")

@@ -8,6 +8,9 @@ import pandas as pd
 from fucci_color_state import color_core_state, color_state_bin
 
 
+EVENT_AXES = ("elapsed_days", "session_index")
+
+
 def _group_columns(observations: pd.DataFrame) -> list[str]:
     columns = [column for column in ("match_policy", "track_uid", "roi_id") if column in observations]
     if "track_uid" not in columns:
@@ -182,13 +185,22 @@ def first_events_per_roi_direction(events: pd.DataFrame) -> pd.DataFrame:
 def summarize_event_aligned_observations(
     aligned: pd.DataFrame,
     *,
+    axis: str = "elapsed_days",
     first_events_only: bool = True,
     events: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
-    """Summarize event-triggered color-Z values with event and ROI counts."""
+    """Average color-Z at each offset from the event, in elapsed days or in sessions.
 
+    The two offsets are not interchangeable: with uneven imaging days, two events can be
+    the same number of days but a different number of sessions away. Each summary therefore
+    pools every event at one offset of its own ``axis``.
+    """
+
+    if axis not in EVENT_AXES:
+        raise ValueError(f"axis must be one of {', '.join(EVENT_AXES)}")
+    offset_column = f"relative_{axis}"
     if aligned.empty:
-        return pd.DataFrame(columns=["relative_session_index", "relative_elapsed_days", "mean_color_z", "sem_color_z", "median_color_z", "mean_eclipse_z", "sem_eclipse_z", "median_eclipse_z", "n_events_contributing", "n_unique_rois_contributing"])
+        return pd.DataFrame(columns=[offset_column, "mean_color_z", "sem_color_z", "median_color_z", "mean_eclipse_z", "sem_eclipse_z", "median_eclipse_z", "n_events_contributing", "n_unique_rois_contributing"])
     source = aligned
     if first_events_only and events is not None:
         first_ids = set(first_events_per_roi_direction(events)["event_id"])
@@ -196,14 +208,13 @@ def summarize_event_aligned_observations(
     z_column = _z_column(source)
     source = source.loc[pd.to_numeric(source[z_column], errors="coerce").notna()].copy()
     rows = []
-    for (session_offset, elapsed_offset), group in source.groupby(["relative_session_index", "relative_elapsed_days"], sort=True):
+    for offset, group in source.groupby(offset_column, sort=True):
         values = pd.to_numeric(group[z_column], errors="coerce").to_numpy(dtype=float)
         mean = float(values.mean())
         sem = float(values.std(ddof=1) / np.sqrt(len(values))) if len(values) > 1 else 0.0
         median = float(np.median(values))
         rows.append({
-            "relative_session_index": int(session_offset),
-            "relative_elapsed_days": float(elapsed_offset),
+            offset_column: offset,
             "mean_color_z": mean,
             "sem_color_z": sem,
             "median_color_z": median,

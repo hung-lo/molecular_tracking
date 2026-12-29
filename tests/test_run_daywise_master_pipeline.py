@@ -71,7 +71,15 @@ def test_resume_requires_current_normalization_provenance(tmp_path: Path) -> Non
     assert not _has_current_extraction(extraction)
     for name in ("session_coverage_fit_qc.csv", "longest_supported_window.json", "matched_roi_tracks_longest_supported_window.csv", "matched_roi_metrics_longest_supported_window.csv"):
         (extraction / name).touch()
-    (extraction / "run_log.json").write_text(json.dumps({"analysis_version": "0.3.3", "normalization": {"population": "fit_clean_signal_valid_session_rois"}}))
+    (extraction / "run_log.json").write_text(json.dumps({
+        "analysis_version": "0.3.4", "normalization": {"population": "fit_clean_signal_valid_session_rois"},
+        "output_paths": {"policy_status": "/elsewhere/policy_status.csv", "note": "configured", "extra": "/elsewhere/extra.csv"},
+    }))
+    for name in ("session_manifest_resolved.csv", "matched_roi_intensity_results_raw.csv", "matched_roi_geometry_qc_long.csv", "matched_track_qc_summary.csv", "matched_roi_log_ratio_metrics_all_observed.csv", "matched_roi_trajectory_observations_eligible.csv"):
+        assert not _has_current_extraction(extraction)
+        (extraction / name).touch()
+    assert not _has_current_extraction(extraction)  # a table the extraction recorded is missing
+    (extraction / "extra.csv").touch()
     assert _has_current_extraction(extraction)
 
 
@@ -714,6 +722,8 @@ def test_resume_reuses_extraction_only_for_the_same_settings_and_tracks(
         ({"max_pair_gap": 3}, None, ValueError),
         ({"trajectory_min_sessions": 0}, None, ValueError),
         ({"min_segmentation_pass_fraction": 0.0}, None, ValueError),
+        ({"epsilon": 0.0}, None, ValueError),
+        ({"top_n": 0}, None, ValueError),
     ],
 )
 def test_overwrite_keeps_the_previous_run_when_inputs_are_invalid(
@@ -723,6 +733,7 @@ def test_overwrite_keeps_the_previous_run_when_inputs_are_invalid(
     previous = tmp_path / "runs" / "run" / "extraction" / "primary_final_tracks.csv"
     previous.parent.mkdir(parents=True)
     previous.write_text("earlier results", encoding="utf-8")
+    (tmp_path / "runs" / "run" / "run_manifest.json").write_text("{}", encoding="utf-8")
     if missing is not None:
         (tmp_path / missing).unlink()
 
@@ -737,6 +748,7 @@ def test_overwrite_replaces_the_previous_run_when_inputs_are_valid(tmp_path: Pat
     previous = tmp_path / "runs" / "run" / "old.csv"
     previous.parent.mkdir(parents=True)
     previous.write_text("earlier results", encoding="utf-8")
+    (tmp_path / "runs" / "run" / "run_manifest.json").write_text("{}", encoding="utf-8")
 
     run_dir = master.run_master_pipeline(config)
 
@@ -824,3 +836,101 @@ def test_resume_extracts_again_when_an_image_changed(
     log_path.write_text(json.dumps(log), encoding="utf-8")
     master.run_master_pipeline(replace(config, resume=True))
     assert "did not record them" in capsys.readouterr().out
+
+
+def _files(folder: Path) -> dict[str, bytes]:
+    return {str(path.relative_to(folder)): path.read_bytes() for path in sorted(folder.rglob("*")) if path.is_file()}
+
+
+def test_overwrite_refuses_folders_that_are_not_an_earlier_run(tmp_path: Path) -> None:
+    config = _synthetic_master_config(tmp_path, overwrite=True)
+    unrelated = tmp_path / "runs" / "notes"
+    unrelated.mkdir(parents=True)
+    (unrelated / "keep.csv").write_text("mine", encoding="utf-8")
+    with pytest.raises(ValueError, match="does not look like an earlier run"):
+        master.run_master_pipeline(replace(config, run_name="notes"))
+    assert (unrelated / "keep.csv").read_text(encoding="utf-8") == "mine"
+
+    # A folder with the images stays, even if an earlier run was written into it.
+    (tmp_path / "run_manifest.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="holds inputs of this run"):
+        master.run_master_pipeline(replace(config, output_root=str(tmp_path.parent), run_name=tmp_path.name))
+    assert (tmp_path / "s0_mask.tif").is_file()
+
+    (tmp_path / "runs" / "link").symlink_to(unrelated, target_is_directory=True)
+    with pytest.raises(ValueError, match="not a plain folder"):
+        master.run_master_pipeline(replace(config, run_name="link"))
+
+
+def test_refused_runs_leave_the_earlier_run_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = _synthetic_master_config(tmp_path)
+    run_dir = master.run_master_pipeline(replace(config, sessions="first:2", resume=True))  # nothing to resume yet
+    assert (run_dir / "run_manifest.json").is_file()
+    before = _files(run_dir)
+
+    with pytest.raises(ValueError, match="requested session subset differs"):
+        master.run_master_pipeline(replace(config, sessions="last:2", resume=True))
+    monkeypatch.setattr(master, "_acquisition_settings_checks", lambda *_args: ([], pd.DataFrame({"new": [1]}), {"status": "new"}))
+    with pytest.raises(FileExistsError, match="does not match"):
+        master.run_master_pipeline(replace(config, sessions="first:2", resume=True, z_um_per_plane=9.0))
+
+    def inconsistent(*_args: object) -> None:
+        raise ValueError("Required acquisition settings changed")
+
+    monkeypatch.setattr(master, "_acquisition_settings_checks", inconsistent)
+    with pytest.raises(ValueError, match="acquisition settings changed"):
+        master.run_master_pipeline(replace(config, sessions="first:2", overwrite=True))
+    assert _files(run_dir) == before
+
+
+def test_resume_checks_the_extraction_inputs_and_keeps_user_tables(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config = _synthetic_master_config(tmp_path)
+    run_dir = master.run_master_pipeline(config)
+    extraction = run_dir / "extraction"
+    notes = extraction / "my_notes.csv"
+    notes.write_text("track_uid,label,comment\ns0:1,001,NA\n", encoding="utf-8")
+    capsys.readouterr()
+    master.run_master_pipeline(replace(config, resume=True))
+    assert "Reusing existing extraction output" in capsys.readouterr().out
+    assert notes.read_text(encoding="utf-8") == "track_uid,label,comment\ns0:1,001,NA\n"
+
+    log_path = extraction / "run_log.json"
+    log = json.loads(log_path.read_text(encoding="utf-8"))
+    log_path.write_text(json.dumps({**log, "match_roi_features_sha256": "other"}), encoding="utf-8")
+    sessions = pd.read_csv(extraction / "session_manifest_resolved.csv")
+    sessions.assign(acquisition_date="2020-01-01").to_csv(extraction / "session_manifest_resolved.csv", index=False)
+    master.run_master_pipeline(replace(config, resume=True))
+    assert "Changed: matched ROI features, session manifest" in capsys.readouterr().out
+
+    (extraction / "matched_roi_geometry_qc_long.csv").unlink()
+    master.run_master_pipeline(replace(config, resume=True))
+    assert (extraction / "matched_roi_geometry_qc_long.csv").is_file()
+
+
+def test_new_extraction_replaces_a_link_but_not_its_target(tmp_path: Path) -> None:
+    source, target, link = tmp_path / "new", tmp_path / "elsewhere", tmp_path / "extraction"
+    for folder in (source, target):
+        folder.mkdir()
+        (folder / "table.csv").write_text(folder.name, encoding="utf-8")
+    link.symlink_to(target, target_is_directory=True)
+    master._relocate_extraction_output(source, link)
+    assert not link.is_symlink()
+    assert (link / "table.csv").read_text(encoding="utf-8") == "new"
+    assert (target / "table.csv").read_text(encoding="utf-8") == "elsewhere"
+
+
+def test_tracks_rejected_by_qc_are_not_plotted(tmp_path: Path) -> None:
+    config = _synthetic_master_config(
+        tmp_path, min_volume_um3=1e6, skip_quick_plots=False, skip_ranked_roi_views=False, top_n=3)
+    run_dir = master.run_master_pipeline(config)
+    assert pd.read_csv(run_dir / "extraction" / "primary_final_tracks.csv").empty
+    assert not pd.read_csv(run_dir / "extraction" / "matched_roi_log_ratio_metrics_complete.csv").empty
+    ranked = run_dir / "plots" / "graph" / "single_roi_raw_validation"
+    assert pd.read_csv(ranked / "ranked_roi_batch_index.csv").empty
+    assert not list(ranked.rglob("*.png"))
+    profile = json.loads((ranked / "ranked_roi_render_profile.json").read_text(encoding="utf-8"))
+    assert "no_track_passed_qc" in profile["ranking_decision_reason"]
+    ranked_tables = list((run_dir / "plots").rglob("top*_clusters.csv"))
+    assert ranked_tables and all(pd.read_csv(path).empty for path in ranked_tables)

@@ -49,28 +49,30 @@ def _json_value(value: Any) -> Any:
     return value
 
 
-def _prepare_output(output_dir: Path, overwrite: bool, policy: str) -> pd.DataFrame:
-    previous = _read_csv(output_dir / "manual_stitch_review_manifest.csv") if output_dir.exists() else pd.DataFrame()
+def _previous_manual_review(output_dir: Path, overwrite: bool) -> pd.DataFrame:
+    if output_dir.exists() and any(output_dir.iterdir()) and not overwrite:
+        raise FileExistsError(f"output directory is not empty: {output_dir}; pass --overwrite")
+    return _read_csv(output_dir / "manual_stitch_review_manifest.csv") if output_dir.exists() else pd.DataFrame()
+
+
+def _clear_previous_outputs(output_dir: Path) -> None:
+    """Remove an earlier result, once its replacement is ready to be written.
+
+    The manual review table stays: it holds the reviewer's entries until it is replaced.
+    """
+
     known = {
         "stitch_candidates.csv", "stitch_proposals.csv", "stitch_assignments.csv",
         "track_stitch_edges.csv", "track_uid_stitch_map.csv",
         "stitch_summary.json", "stitch_run_log.json", "synthetic_stitch_benchmark.csv",
-        "synthetic_stitch_threshold_sweep.csv", "manual_stitch_review_manifest.csv",
+        "synthetic_stitch_threshold_sweep.csv",
     }
     known.update(f"tracks_{value}_stitched.csv" for value in ("graph", "balanced", "high"))
-    if output_dir.exists() and any(output_dir.iterdir()) and not overwrite:
-        raise FileExistsError(f"output directory is not empty: {output_dir}; pass --overwrite")
     output_dir.mkdir(parents=True, exist_ok=True)
-    if overwrite:
-        for name in known:
-            path = output_dir / name
-            if path.is_file():
-                path.unlink()
-        panel_dir = output_dir / "review_panels"
-        if panel_dir.is_dir():
-            for path in panel_dir.glob("*.png"):
-                path.unlink()
-    return previous
+    for name in known:
+        (output_dir / name).unlink(missing_ok=True)
+    for path in (output_dir / "review_panels").glob("*.png"):
+        path.unlink()
 
 
 def _manual_manifest(proposals: pd.DataFrame, previous: pd.DataFrame) -> pd.DataFrame:
@@ -149,7 +151,7 @@ def run_endpoint_stitching(
         raise FileNotFoundError(f"state CSV was not found: {state_csv}")
     if extraction_dir is not None and not Path(extraction_dir).is_dir():
         raise FileNotFoundError(f"extraction directory was not found: {extraction_dir}")
-    previous_manual = _prepare_output(output_dir, overwrite, policy)
+    previous_manual = _previous_manual_review(output_dir, overwrite)
     total_start = time.perf_counter()
     canonical_paths = sorted(path for path in match_dir.iterdir() if path.is_file())
     canonical_before = _hashes(canonical_paths)
@@ -200,6 +202,7 @@ def run_endpoint_stitching(
     wrote_stitched = bool(write_stitched_tracks and not proposal_only and allowed_to_write)
     review = select_review_samples(assignments, max_panels=max_review_panels, random_seed=random_seed, config=config)
 
+    _clear_previous_outputs(output_dir)
     candidates.to_csv(output_dir / "stitch_candidates.csv", index=False)
     proposals.to_csv(output_dir / "stitch_proposals.csv", index=False)
     assignments.to_csv(output_dir / "stitch_assignments.csv", index=False)

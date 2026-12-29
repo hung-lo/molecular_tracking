@@ -15,6 +15,7 @@ for _directory in (_ROOT / "core", _ROOT / "plotting"):
         sys.path.append(str(_directory))
 
 from roi_log_ratio_analysis import (
+    choose_population_table,
     decide_ranking_population,
     has_usable_day0_baseline,
     select_top_changing_rois,
@@ -42,30 +43,20 @@ def _first_existing(root: Path, names: tuple[str, ...]) -> Path:
     raise FileNotFoundError(f"None of {names} was found in {root}")
 
 
-def _first_nonempty_metrics(root: Path, names: tuple[str, ...]) -> Path:
-    existing = [root / name for name in names if (root / name).is_file()]
-    if not existing:
-        raise FileNotFoundError(f"None of {names} was found in {root}")
-    for candidate in existing:
-        try:
-            if not pd.read_csv(candidate, nrows=1).empty:
-                return candidate
-        except pd.errors.EmptyDataError:
-            continue
-    return existing[0]
+def _resolve_run_inputs(run_dir: Path, policy: str) -> tuple[Path, bool, Path, Path]:
+    """Resolve current master-run inputs, with support for legacy flat runs.
 
-
-def _resolve_run_inputs(run_dir: Path) -> tuple[Path, Path, Path]:
-    """Resolve current master-run inputs, with support for legacy flat runs."""
+    The flag tells whether QC rejected every complete track.
+    """
     extraction = run_dir / "extraction"
     if extraction.is_dir():
         return (
-            _first_nonempty_metrics(extraction, METRIC_NAMES),
+            *choose_population_table(extraction, METRIC_NAMES, policy),
             _first_existing(extraction, RAW_NAMES),
             _first_existing(extraction, ("session_manifest_resolved.csv",)) if (extraction / "session_manifest_resolved.csv").is_file() else _first_existing(run_dir / "matching", ("session_manifest_resolved.csv",)),
         )
     return (
-        _first_nonempty_metrics(run_dir, METRIC_NAMES),
+        *choose_population_table(run_dir, METRIC_NAMES, policy),
         _first_existing(run_dir, RAW_NAMES),
         _first_existing(run_dir, ("session_manifest_resolved.csv",)),
     )
@@ -84,7 +75,7 @@ def _resolve_feature_table(run_dir: Path) -> Path | None:
 
 
 def _filter_policy(table: pd.DataFrame, policy: str) -> pd.DataFrame:
-    if policy == "all" or "match_policy" not in table.columns:
+    if policy == "all" or table.empty or "match_policy" not in table.columns:
         return table
     filtered = table.loc[table["match_policy"].astype(str).eq(policy)].copy()
     if filtered.empty:
@@ -112,7 +103,7 @@ def build_ranked_roi_views(
         render_z_radius = z_radius
     if render_z_radius < 0:
         raise ValueError("render_z_radius must be >= 0")
-    metrics_path, raw_path, manifest_path = _resolve_run_inputs(root)
+    metrics_path, qc_rejected_all, raw_path, manifest_path = _resolve_run_inputs(root, policy)
     analysis_root = metrics_path.parent
     metrics = _filter_policy(pd.read_csv(metrics_path), policy)
     raw = _filter_policy(pd.read_csv(raw_path), policy)
@@ -137,7 +128,10 @@ def build_ranked_roi_views(
             window_problem = "longest_supported_window_metadata_invalid"
     saved_window_metrics = None
     saved_window_tracks = None
-    if selection.get("status") == "valid":
+    if qc_rejected_all and ranking_population == "auto":
+        # The window table is not filtered by QC, so it would rank the rejected tracks.
+        window_problem = "no_track_passed_qc"
+    elif selection.get("status") == "valid":
         try:
             if window_metrics_path.is_file():
                 saved_window_metrics = _filter_policy(pd.read_csv(window_metrics_path), policy)

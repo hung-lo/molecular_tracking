@@ -35,24 +35,36 @@ def build_trajectory_eligibility(
     rows = []
     if feature_column not in observations:
         raise ValueError(f"Trajectory observations are missing feature column: {feature_column}")
+    # Sessions are counted by their place among the required ones: optional sessions in
+    # between must not look like gaps or move the first and last session.
+    position_by_session = {str(session_id): position for position, session_id in enumerate(session_ids)}
+    observations = observations.loc[observations["session_id"].astype(str).isin(position_by_session)]
     usable_observations = observations.loc[
         observations["ratio_qc_pass"].eq(True)
         & observations[feature_column].notna()
     ].copy()
     if "geometry_qc_pass" in usable_observations and not usable_observations["geometry_qc_pass"].isna().all():
         usable_observations = usable_observations.loc[usable_observations["geometry_qc_pass"].eq(True)]
+    # A track_uid only names one track within its policy.
+    by_policy = "match_policy" in observations and "match_policy" in tracks
+
+    def track_keys(table: pd.DataFrame) -> np.ndarray:
+        uids = table["track_uid"].astype(str)
+        return (table["match_policy"].astype(str) + "|" + uids if by_policy else uids).to_numpy(dtype=object)
+
     # Row positions of each track, so no track has to scan the whole table.
-    observed_rows = observations.groupby(observations["track_uid"].astype(str).to_numpy()).indices
-    usable_rows = usable_observations.groupby(usable_observations["track_uid"].astype(str).to_numpy()).indices
-    observed_session = observations["session_index"].astype(int).to_numpy()
-    usable_session = usable_observations["session_index"].astype(int).to_numpy()
+    observed_rows = observations.groupby(track_keys(observations)).indices
+    usable_keys = track_keys(usable_observations)
+    usable_rows = usable_observations.groupby(usable_keys).indices
+    observed_session = observations["session_id"].astype(str).map(position_by_session).to_numpy(dtype=int)
+    usable_session = usable_observations["session_id"].astype(str).map(position_by_session).to_numpy(dtype=int)
     signal_valid = observations["ratio_qc_pass"].eq(True).to_numpy(dtype=bool, na_value=False)
     usable_columns = {name: usable_observations[name] for name in ("session_index", "session_id", "elapsed_days")}
     no_rows = np.empty(0, dtype=int)
-    for _, track in tracks.iterrows():
+    for (_, track), key in zip(tracks.iterrows(), track_keys(tracks)):
         track_uid = str(track["track_uid"])
-        observed = observed_rows.get(track_uid, no_rows)
-        usable = usable_rows.get(track_uid, no_rows)
+        observed = observed_rows.get(key, no_rows)
+        usable = usable_rows.get(key, no_rows)
         usable = usable[np.argsort(usable_session[usable], kind="stable")]
         usable_indices = sorted(set(usable_session[usable].tolist()))
         present_indices = set(observed_session[observed].tolist())
@@ -138,10 +150,8 @@ def build_trajectory_eligibility(
             "trajectory_ineligibility_reasons",
         ])
         return eligibility, usable_observations.iloc[0:0].copy()
-    eligible_ids = set(eligibility.loc[eligibility["trajectory_eligible"], "track_uid"].astype(str))
-    eligible_observations = usable_observations.loc[
-        usable_observations["track_uid"].astype(str).isin(eligible_ids)
-    ].copy()
+    eligible_keys = set(track_keys(eligibility.loc[eligibility["trajectory_eligible"]]))
+    eligible_observations = usable_observations.loc[pd.Series(usable_keys, index=usable_observations.index).isin(eligible_keys)].copy()
     return eligibility, eligible_observations
 
 
@@ -153,7 +163,7 @@ def build_trajectory_matrices(
     if feature_column not in observations:
         raise ValueError(f"Trajectory observations are missing feature column: {feature_column}")
     index_columns = [column for column in ["match_policy", "track_uid", "roi_id"] if column in observations]
-    raw = observations.pivot_table(
+    raw = observations.assign(session_id=observations["session_id"].astype(str)).pivot_table(
         index=index_columns, columns="session_id", values=feature_column, aggfunc="first"
     ).reindex(columns=session_ids)
     mask = raw.notna().astype(int)

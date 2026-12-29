@@ -3,14 +3,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime, timezone
 import importlib.metadata
 import json
-import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from typing import Any
@@ -24,7 +20,7 @@ for _path in (_ROOT, _ROOT / "core", _ROOT / "matching", _ROOT / "plotting", _RO
         sys.path.insert(0, str(_path))
 
 from fucci_color_state import MODAL_BANDWIDTH_SCALE, fit_session_modal_fits, score_color_state_table
-from fucci_run_io import file_sha256, is_filesystem_root, require_replaceable_output, resolve_fucci_master_run
+from fucci_run_io import file_sha256, is_filesystem_root, read_session_table, require_replaceable_output, resolve_fucci_master_run, staged_output
 from plotting.fucci_color_state_plots import plot_color_z_distribution, plot_modal_fit_sd_zones
 
 
@@ -126,30 +122,6 @@ def _occupancy(scored: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     return pd.DataFrame(occupancy_rows), pd.DataFrame(qc_rows)
 
 
-@contextmanager
-def _staged_output(output: Path) -> Iterator[Path]:
-    """Yield a folder beside ``output`` that replaces it once everything is written.
-
-    An earlier output is only deleted after the new one is in place.
-    """
-
-    staging = output.with_name(f".{output.name}.partial-{os.getpid()}")
-    earlier = output.with_name(f".{output.name}.earlier-{os.getpid()}")
-    staging.mkdir(parents=True)
-    try:
-        yield staging
-        if output.exists():
-            output.rename(earlier)
-        staging.rename(output)
-    except BaseException:
-        if earlier.exists() and not output.exists():
-            earlier.rename(output)
-        shutil.rmtree(staging, ignore_errors=True)
-        raise
-    if earlier.exists():
-        shutil.rmtree(earlier)
-
-
 def run_color_state(
     run_dir: str | Path,
     reference: str | Path,
@@ -183,14 +155,24 @@ def run_color_state(
         if not overwrite:
             raise FileExistsError(f"Color-state output already exists: {output}; use --overwrite")
         require_replaceable_output(output, "run_manifest.json", "postprocess_schema_version", POSTPROCESS_SCHEMA_VERSION)
+    # Hashed before reading: a file replaced meanwhile then no longer matches its hash.
+    input_hashes = {
+        "run_manifest.json": file_sha256(source.run_manifest_path),
+        "extraction/run_log.json": file_sha256(source.extraction_run_log_path),
+        f"extraction/{source.session_population_path.name}": file_sha256(source.session_population_path),
+        f"extraction/{source.matched_observations_path.name}": file_sha256(source.matched_observations_path),
+        f"extraction/{source.geometry_path.name}": file_sha256(source.geometry_path),
+        f"extraction/{source.track_summary_path.name}": file_sha256(source.track_summary_path),
+    }
+    reference_sha256 = file_sha256(reference_path)
     reference_json, reference_sd = _read_reference(reference_path)
     fit_settings = reference_json.get("fit", {})
     min_fit_rois = int(fit_settings.get("min_fit_rois", 50))
     bandwidth_scale = float(fit_settings.get("bandwidth_scale", MODAL_BANDWIDTH_SCALE))
-    native = pd.read_csv(source.session_population_path)
-    observations = pd.read_csv(source.matched_observations_path)  # type: ignore[arg-type]
+    native = read_session_table(source.session_population_path)
+    observations = read_session_table(source.matched_observations_path)  # type: ignore[arg-type]
     selected = _select_policy(observations, policy)
-    geometry = pd.read_csv(source.geometry_path)  # type: ignore[arg-type]
+    geometry = read_session_table(source.geometry_path)  # type: ignore[arg-type]
     selected = _merge_geometry(selected, geometry)
     session_fits = fit_session_modal_fits(
         native,
@@ -204,9 +186,11 @@ def run_color_state(
         print(warning, flush=True)
     native_scored = score_color_state_table(native, session_fits, reference_sd)
     scored = score_color_state_table(selected, session_fits, reference_sd)
+    optional = scored["session_id"].isin(source.optional_session_ids)
+    scored.loc[optional, ["color_state_qc_reason", "eclipse_state_qc_reason"]] = "optional_session_not_scored"
     occupancy, native_qc = _occupancy(native_scored)
     matched_only_occupancy, matched_qc = _occupancy(scored)
-    with _staged_output(output) as staging:
+    with staged_output(output) as staging:
         normalization = staging / "normalization"
         normalization.mkdir()
         plots = staging / "plots"
@@ -224,14 +208,6 @@ def run_color_state(
         plot_modal_fit_sd_zones(first_native, first_fit, reference_sd, plots / "green_red_modal_fit_sd_zones_example.png")
         plot_color_z_distribution(native_scored, plots / "eclipse_z_distribution.png")
 
-        input_hashes = {
-            "run_manifest.json": file_sha256(source.run_manifest_path),
-            "extraction/run_log.json": file_sha256(source.extraction_run_log_path),
-            f"extraction/{source.session_population_path.name}": file_sha256(source.session_population_path),
-            f"extraction/{source.matched_observations_path.name}": file_sha256(source.matched_observations_path),
-            f"extraction/{source.geometry_path.name}": file_sha256(source.geometry_path),
-            f"extraction/{source.track_summary_path.name}": file_sha256(source.track_summary_path),
-        }
         log = {
             "postprocess_schema_version": POSTPROCESS_SCHEMA_VERSION,
             "created_utc": datetime.now(timezone.utc).isoformat(),
@@ -245,7 +221,7 @@ def run_color_state(
             "source_extraction_run_log_sha256": input_hashes["extraction/run_log.json"],
             "source_input_table_sha256": input_hashes,
             "reference_json_path": str(reference_path),
-            "reference_json_sha256": file_sha256(reference_path),
+            "reference_json_sha256": reference_sha256,
             "reference_schema_version": reference_json["schema_version"],
             "reference_robust_sd_log2": reference_sd,
             "fit": {"method": "linear_gaussian_kernel_modal", "min_fit_rois": min_fit_rois, "bandwidth_scale": bandwidth_scale, "predictor": "red", "response": "green", "optimizer": "Nelder-Mead"},
@@ -258,6 +234,7 @@ def run_color_state(
                 for name in ("color_state_session_fits.csv", "matched_roi_color_state_all_observed.csv")
             },
             "row_counts": {"native": int(len(native)), "native_valid_scored_observations": int(native_scored["eclipse_state_qc_pass"].sum()), "matched_observations": int(len(scored)), "matched_valid_scored_observations": int(scored["eclipse_state_qc_pass"].sum()), "sessions": int(len(session_fits))},
+            "optional_sessions_not_scored": list(source.optional_session_ids),
             "warnings": fit_warnings,
         }
         (normalization / "run_log.json").write_text(json.dumps(log, indent=2, sort_keys=True), encoding="utf-8")

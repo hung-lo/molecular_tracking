@@ -153,7 +153,8 @@ def list_published_weekly_product_files(weekly_output_dir: str | Path) -> list[P
         path = weekly_output_dir / file_name
         if path.is_file():
             files.append(path)
-    return sorted({path.resolve() for path in files})
+    # Not resolved: for a linked file, only the link belongs to this product.
+    return sorted(set(files))
 
 
 def _published_content_files(weekly_output_dir: str | Path) -> list[Path]:

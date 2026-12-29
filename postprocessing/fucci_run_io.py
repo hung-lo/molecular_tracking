@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path, PurePath
+import shutil
 from typing import Any
 
 import pandas as pd
@@ -20,6 +24,7 @@ SESSION_POPULATION_NAME = "matched_session_population_roi_metrics.csv"
 MATCHED_OBSERVATIONS_NAME = "matched_roi_log_ratio_metrics_all_observed.csv"
 GEOMETRY_NAME = "matched_roi_geometry_qc_long.csv"
 TRACK_SUMMARY_NAME = "matched_track_qc_summary.csv"
+SESSION_MANIFEST_NAME = "session_manifest_resolved.csv"
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,7 @@ class FucciMasterRunInputs:
     mouse_id: str
     laser_nm: int | None
     session_ids: tuple[str, ...]
+    optional_session_ids: tuple[str, ...]
     run_manifest: dict[str, Any]
     extraction_run_log: dict[str, Any]
 
@@ -45,6 +51,36 @@ def file_sha256(path: str | Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def read_session_table(path: str | Path) -> pd.DataFrame:
+    """Read a table with its session IDs as text, so that ``20260511`` does not become a number."""
+
+    return pd.read_csv(path, dtype={"session_id": str})
+
+
+@contextmanager
+def staged_output(output: Path) -> Iterator[Path]:
+    """Yield a folder beside ``output`` that replaces it once everything is written.
+
+    An earlier output is only deleted after the new one is in place.
+    """
+
+    staging = output.with_name(f".{output.name}.partial-{os.getpid()}")
+    earlier = output.with_name(f".{output.name}.earlier-{os.getpid()}")
+    staging.mkdir(parents=True)
+    try:
+        yield staging
+        if output.exists():
+            output.rename(earlier)
+        staging.rename(output)
+    except BaseException:
+        if earlier.exists() and not output.exists():
+            earlier.rename(output)
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    if earlier.exists():
+        shutil.rmtree(earlier)
 
 
 def is_filesystem_root(path: PurePath) -> bool:
@@ -113,6 +149,22 @@ def _manifest_session_ids(manifest: dict[str, Any]) -> tuple[str, ...]:
     return ()
 
 
+def _sessions_by_requirement(extraction: Path, manifest: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Return the required and the optional session IDs, as far as the run recorded them."""
+
+    path = extraction / SESSION_MANIFEST_NAME
+    if path.is_file():
+        sessions = read_session_table(path)
+        if {"session_id", "required"}.issubset(sessions.columns):
+            is_required = sessions["required"].astype(str).str.strip().str.lower().isin({"true", "1", "yes"})
+            return set(sessions.loc[is_required, "session_id"]), set(sessions.loc[~is_required, "session_id"])
+    session_ids = set(_manifest_session_ids(manifest))
+    details = manifest.get("manifest")
+    if isinstance(details, dict) and details.get("n_required_sessions") == len(session_ids):
+        return session_ids, set()
+    return set(), set()
+
+
 def _metadata_value(manifest: dict[str, Any], keys: tuple[str, ...]) -> Any:
     for key in keys:
         if manifest.get(key) is not None:
@@ -172,15 +224,21 @@ def resolve_fucci_master_run(
         session_population,
         {"session_id", "session_index", "acquisition_date", "elapsed_days", "red", "green", "ratio_qc_pass"},
     )
-    population_table = pd.read_csv(session_population, usecols=["session_id", "session_index", "acquisition_date", "elapsed_days"])
-    population_table["session_id"] = population_table["session_id"].astype(str)
-    metadata = population_table.drop_duplicates()
+    metadata_columns = ["session_id", "session_index", "acquisition_date", "elapsed_days"]
+    metadata = read_session_table(session_population)[metadata_columns].drop_duplicates()
     if metadata.groupby("session_id", sort=False).size().gt(1).any():
         raise ValueError(f"Session metadata is inconsistent in {session_population}")
     session_ids = tuple(metadata["session_id"].drop_duplicates().tolist())
     manifest_ids = _manifest_session_ids(manifest)
     if manifest_ids and not set(session_ids).issubset(set(manifest_ids)):
         raise ValueError("Session population contains IDs absent from run_manifest.json")
+    required_ids, optional_ids = _sessions_by_requirement(extraction, manifest)
+    absent = sorted(required_ids.difference(session_ids))
+    if absent:
+        raise ValueError(
+            f"{session_population} has no ROIs for required sessions: {', '.join(absent)}. "
+            "Re-run the master extraction first."
+        )
 
     paths: dict[str, Path | None] = {}
     required = {
@@ -197,8 +255,9 @@ def resolve_fucci_master_run(
         paths[field] = path if path.is_file() else None
 
     if require_matched and paths["matched_observations_path"] is not None:
-        observed_ids = set(pd.read_csv(paths["matched_observations_path"], usecols=["session_id"])["session_id"].astype(str))
-        if not observed_ids.issubset(set(session_ids)):
+        observed_ids = set(read_session_table(paths["matched_observations_path"])["session_id"])
+        # The native population only holds required sessions; tracks may include optional ones.
+        if not observed_ids.issubset(set(session_ids) | optional_ids):
             raise ValueError("Matched observations contain session IDs absent from the native population")
 
     mouse_id = _metadata_value(manifest, ("mouse_id", "dataset"))
@@ -222,6 +281,7 @@ def resolve_fucci_master_run(
         mouse_id=str(mouse_id),
         laser_nm=laser_nm,
         session_ids=session_ids,
+        optional_session_ids=tuple(sorted(optional_ids.difference(session_ids))),
         run_manifest=manifest,
         extraction_run_log=extraction_log,
     )

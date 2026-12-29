@@ -459,3 +459,36 @@ def test_registration_qc_flags_an_exempt_alignment_for_review() -> None:
     assert "strong_identity_disruption_widespread" in row["identity_warnings"]
     assert bool(row["identity_review_suggested"])
     assert row["final_cycle_triangles"] == 0
+
+
+def test_resume_matches_again_when_registration_qc_is_incomplete(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setattr(runner, "fit_image_affine", lambda _a, _b, _initial, _step: (
+        ImageTransform(np.eye(3), np.zeros(3), method="image_affine"), {"optimizer_success": True}))
+    monkeypatch.setattr(runner, "image_quality", lambda *_args: _image_quality())
+    manifest_path = _build_image_dataset(tmp_path)
+    settings = dict(registration_mode="image_affine", skip_qc=True, resume=True)
+    output = run_daywise_roi_matching(manifest_path, tmp_path / "out", **settings)
+    path = output / "pairwise_registration_qc.csv"
+    complete = pd.read_csv(path)
+    for incomplete, message in (
+        (complete.drop(columns="identity_review_suggested"), "column identity_review_suggested"),
+        (complete.iloc[1:], "registration QC of "),
+        (complete.iloc[:0], "registration QC of "),
+    ):
+        incomplete.to_csv(path, index=False)
+        capsys.readouterr()
+        run_daywise_roi_matching(manifest_path, output, **settings)
+        assert message in capsys.readouterr().out
+        pd.testing.assert_frame_equal(pd.read_csv(path), complete)
+
+
+def test_overwrite_removes_tables_that_describe_the_earlier_matching(tmp_path: Path) -> None:
+    manifest_path = _build_dataset(tmp_path)
+    settings = dict(registration_mode="legacy", skip_qc=True)
+    output = run_daywise_roi_matching(manifest_path, tmp_path / "out", save_candidates=True, **settings)
+    (output / "tracks_graph.csv").write_text("old")
+    (output / "my_notes.csv").write_text("mine")
+    run_daywise_roi_matching(manifest_path, output, overwrite=True, **settings)
+    assert not (output / "tracks_graph.csv").exists()
+    assert not (output / "pairwise_candidates.csv").exists()
+    assert (output / "my_notes.csv").read_text() == "mine"

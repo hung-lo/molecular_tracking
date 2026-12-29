@@ -438,6 +438,19 @@ def _default_run_name(pairs: list[SessionPair]) -> str:
     return f"cross_laser_920_to_1050_{scope}"
 
 
+RUN_MARKER_NAME = "cross_laser_run.txt"
+
+
+def _is_cross_laser_run(run_dir: Path) -> bool:
+    if (run_dir / RUN_MARKER_NAME).is_file():
+        return True
+    try:
+        manifest = json.loads((run_dir / "run_manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(manifest, dict) and "primary_moving_source" in manifest
+
+
 def _prepare_run_dir(
     config: ProjectConfig,
     *,
@@ -450,14 +463,25 @@ def _prepare_run_dir(
         config.paths.derivatives_root / mouse_id / "cross_laser" / "920_to_1050" / "runs"
     )
     root = validate_output_path(output_root or default_root, config)
+    if run_name in {"", ".", ".."} or Path(run_name).name != run_name or "\\" in run_name:
+        raise ValueError(f"--run-name must be a plain folder name, without a path: {run_name!r}")
     run_dir = validate_output_path(root / run_name, config)
+    if run_dir != root / run_name:
+        raise ValueError(f"Refusing to use {root / run_name}: it is a link to {run_dir}")
     if run_dir.exists():
         if not overwrite:
             raise FileExistsError(
                 f"Cross-laser run already exists: {run_dir}; choose --run-name or --overwrite."
             )
+        if any(run_dir.iterdir()) and not _is_cross_laser_run(run_dir):
+            raise ValueError(
+                f"Refusing to overwrite {run_dir}: it does not look like an earlier cross-laser run "
+                f"(no run_manifest.json or {RUN_MARKER_NAME}). Choose another --run-name or remove it yourself."
+            )
         shutil.rmtree(run_dir)
     run_dir.mkdir(parents=True, exist_ok=False)
+    # The manifest is only written at the end; this also identifies an interrupted run.
+    (run_dir / RUN_MARKER_NAME).write_text("Written by tools/build_cross_laser_roi_map.py\n", encoding="utf-8")
     return run_dir
 
 

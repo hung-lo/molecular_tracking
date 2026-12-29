@@ -13,7 +13,6 @@ import hashlib
 import importlib.metadata as metadata
 import json
 from pathlib import Path
-import shutil
 import subprocess
 from typing import Any, Mapping
 
@@ -2229,29 +2228,31 @@ def _state_endpoint_metrics(endpoints: pd.DataFrame, state: pd.DataFrame, sessio
     }
 
 
-def _prepare_output_directory(output_dir: Path, *, overwrite: bool) -> pd.DataFrame:
-    """Prepare evaluator outputs while preserving any prior manual labels."""
+def _previous_classifications(output_dir: Path, *, overwrite: bool) -> pd.DataFrame:
+    """Read any prior manual labels; refuse an output directory in use unless overwriting."""
 
-    previous = _read_csv(output_dir / "endpoint_classification.csv") if output_dir.exists() else pd.DataFrame()
     if output_dir.exists() and any(output_dir.iterdir()) and not overwrite:
         raise FileExistsError(f"Output directory already exists: {output_dir}; use --overwrite")
+    return _read_csv(output_dir / "endpoint_classification.csv") if output_dir.exists() else pd.DataFrame()
+
+
+def _clear_previous_outputs(output_dir: Path) -> None:
+    """Remove an earlier evaluation, once its replacement is ready to be written.
+
+    The classification table stays: it holds manual labels until it is replaced.
+    """
+
     output_dir.mkdir(parents=True, exist_ok=True)
-    if overwrite:
-        generated_files = {
-            "endpoint_events.csv", "endpoint_candidates.csv", "endpoint_classification.csv",
-            "endpoint_observability_audit.csv", "endpoint_observability_summary.csv",
-            "synthetic_gap_benchmark.csv", "manual_review_manifest.csv", "dropout_summary.csv",
-            "matching_runtime_summary.csv", "matcher_evaluation_summary.json", "evaluation_run_log.json",
-            "matching_runtime_by_pair.png", "matching_runtime_vs_candidate_count.png", "matching_runtime_by_gap.png",
-        }
-        for name in generated_files:
-            path = output_dir / name
-            if path.is_file():
-                path.unlink()
-        review_dir = output_dir / "review_panels"
-        if review_dir.exists():
-            shutil.rmtree(review_dir)
-    return previous
+    for name in (
+        "endpoint_events.csv", "endpoint_candidates.csv",
+        "endpoint_observability_audit.csv", "endpoint_observability_summary.csv",
+        "synthetic_gap_benchmark.csv", "manual_review_manifest.csv", "dropout_summary.csv",
+        "matching_runtime_summary.csv", "matcher_evaluation_summary.json", "evaluation_run_log.json",
+        "matching_runtime_by_pair.png", "matching_runtime_vs_candidate_count.png", "matching_runtime_by_gap.png",
+    ):
+        (output_dir / name).unlink(missing_ok=True)
+    for path in (output_dir / "review_panels").glob("*.png"):
+        path.unlink()
 
 
 def _restore_manual_columns(classifications: pd.DataFrame, previous: pd.DataFrame) -> pd.DataFrame:
@@ -2425,7 +2426,7 @@ def evaluate_daywise_tracking(
         if any(not path.is_file() for path in required_audit):
             raise FileNotFoundError(f"dropout audit needs audit_manifest.json and roi_outcome_audit.csv: {audit_root}")
 
-    previous_classifications = _prepare_output_directory(output_dir, overwrite=overwrite)
+    previous_classifications = _previous_classifications(output_dir, overwrite=overwrite)
     discovered = discover_evaluator_inputs(match_dir, policy)
     if discovered["missing_required"]:
         raise FileNotFoundError("Missing evaluator inputs: " + ", ".join(discovered["missing_required"]))
@@ -2547,6 +2548,7 @@ def evaluate_daywise_tracking(
     runtime = build_runtime_summary(match_dir, policy)
     stage_timings = load_master_stage_timings(match_dir)
 
+    _clear_previous_outputs(output_dir)
     _write_csv(output_dir / "endpoint_events.csv", endpoints, ENDPOINT_COLUMNS)
     _write_csv(output_dir / "endpoint_candidates.csv", endpoint_candidates, ENDPOINT_CANDIDATE_COLUMNS)
     _write_csv(output_dir / "endpoint_classification.csv", classifications, CLASSIFICATION_COLUMNS)

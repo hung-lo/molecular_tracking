@@ -2,6 +2,7 @@ import numpy as np
 import pandas as pd
 import json
 from pathlib import Path
+import shutil
 import pytest
 
 from fucci_reference import aggregate_equal_mouse_reference, build_dead_reference
@@ -78,3 +79,38 @@ def test_reference_needs_every_session_and_only_replaces_a_reference(tmp_path: P
     table.loc[table["session_id"].eq("s0") | (table.groupby("session_id").cumcount() < 10)].to_csv(path, index=False)
     with pytest.raises(ValueError, match="Session s1: Modal fit requires at least 50"):
         build_dead_reference([first, second], tmp_path / "strict")
+
+
+def test_reference_rejects_absent_and_repeated_sessions(tmp_path: Path) -> None:
+    first = _reference_run(tmp_path, "Dead_1", 1)
+    second = _reference_run(tmp_path, "Dead_2", 2)
+    copy = tmp_path / "Dead_1_again"
+    shutil.copytree(first, copy)
+    with pytest.raises(ValueError, match="Session s0 of Dead_1 is in more than one reference run"):
+        build_dead_reference([first, second, copy], tmp_path / "reference")
+
+    path = second / "extraction" / "matched_session_population_roi_metrics.csv"
+    table = pd.read_csv(path)
+    table.loc[table["session_id"].eq("s0")].to_csv(path, index=False)
+    sessions = pd.DataFrame({"session_id": ["s0", "s1"], "required": [True, True]})
+    sessions.to_csv(second / "extraction" / "session_manifest_resolved.csv", index=False)
+    with pytest.raises(ValueError, match="no ROIs for required sessions: s1"):
+        build_dead_reference([first, second], tmp_path / "reference")
+    # A session that was never required may be absent.
+    sessions.assign(required=[True, False]).to_csv(second / "extraction" / "session_manifest_resolved.csv", index=False)
+    assert build_dead_reference([first, second], tmp_path / "reference")["spread"]["n_reference_sessions"] == 3
+
+
+def test_failed_reference_keeps_the_earlier_one(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = [_reference_run(tmp_path, "Dead_1", 1), _reference_run(tmp_path, "Dead_2", 2)]
+    output = tmp_path / "reference"
+    build_dead_reference(runs, output)
+    before = (output / "fucci_dead_color_reference.json").read_bytes()
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr("fucci_reference.plot_dead_reference_residuals", fail)
+    with pytest.raises(RuntimeError, match="disk full"):
+        build_dead_reference(runs, output, overwrite=True)
+    assert (output / "fucci_dead_color_reference.json").read_bytes() == before

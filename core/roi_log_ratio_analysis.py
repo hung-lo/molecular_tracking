@@ -70,13 +70,12 @@ def wide_table_from_long_table(
             )
         )
 
+    # Unlike pivot_table, this keeps an ROI/day whose channels are both missing, and a
+    # channel that is missing everywhere.
     wide_table = (
-        table.pivot_table(
-            index=["roi_id", "day"],
-            columns="channel",
-            values=intensity_column,
-            aggfunc="first",
-        )
+        table.groupby(["roi_id", "day", "channel"])[intensity_column]
+        .first()
+        .unstack("channel")
         .reset_index()
         .rename_axis(columns=None)
         .sort_values(["roi_id", "day"])
@@ -84,6 +83,38 @@ def wide_table_from_long_table(
     )
 
     return wide_table
+
+
+def choose_population_table(directory: Path, names: tuple[str, ...], policy: str = "all") -> tuple[Path, bool]:
+    """Choose the ROI table to plot; also return whether QC rejected every complete track.
+
+    ``names`` starts with the final population and ends with the table of all observed
+    ROIs; the tables in between hold complete tracks before QC. An empty final population
+    is replaced by all observed ROIs only when no track was complete. When there were
+    complete tracks and QC rejected them all, the empty table is the result to show.
+    """
+
+    existing = [directory / name for name in names if (directory / name).is_file()]
+    if not existing:
+        raise FileNotFoundError(f"None of the expected input tables were found in {directory}: {', '.join(names)}")
+    n_rows: dict[Path, int] = {}
+    n_policy_rows: dict[Path, int] = {}
+    for path in existing:
+        try:
+            columns = pd.read_csv(path, nrows=0).columns
+            policies = pd.read_csv(path, usecols=["match_policy" if "match_policy" in columns else columns[0]]).iloc[:, 0]
+        except pd.errors.EmptyDataError:
+            n_rows[path] = n_policy_rows[path] = 0
+            continue
+        n_rows[path] = len(policies)
+        selects_policy = policy != "all" and "match_policy" in columns
+        n_policy_rows[path] = int(policies.astype(str).eq(policy).sum()) if selects_policy else len(policies)
+    first = existing[0]
+    if first.name == names[0] and n_rows[first] == 0:
+        before_qc = [path for path in existing if path.name in names[1:-1]]
+        if any(n_policy_rows[path] for path in before_qc):
+            return first, True
+    return next((path for path in existing if n_policy_rows[path]), first), False
 
 
 def filter_complete_rois(

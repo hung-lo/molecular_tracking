@@ -56,12 +56,13 @@ def test_ranked_view_resolves_nested_master_run_and_manifest_fallback(tmp_path: 
     for name in ("matched_roi_log_ratio_metrics_complete.csv", "matched_roi_intensity_results_raw.csv"):
         (extraction / name).touch()
     (matching / "session_manifest_resolved.csv").touch()
-    metrics, raw, manifest = _resolve_run_inputs(tmp_path)
+    metrics, qc_rejected_all, raw, manifest = _resolve_run_inputs(tmp_path, "graph")
+    assert not qc_rejected_all
     assert metrics.parent == extraction
     assert raw.parent == extraction
     assert manifest.parent == matching
     (extraction / "session_manifest_resolved.csv").touch()
-    assert _resolve_run_inputs(tmp_path)[2].parent == extraction
+    assert _resolve_run_inputs(tmp_path, "graph")[3].parent == extraction
 
 
 def test_raw_view_reads_only_requested_z_planes(tmp_path: Path, monkeypatch) -> None:

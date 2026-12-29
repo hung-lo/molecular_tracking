@@ -50,7 +50,7 @@ from longest_supported_window import select_longest_supported_window
 from trajectory_eligibility import TrajectoryEligibilityConfig, build_trajectory_eligibility, build_trajectory_matrices
 from match_policy_registry import DEFAULT_ANALYSIS_POLICIES, SUPPORTED_MATCH_POLICIES, resolve_requested_policies
 
-ANALYSIS_VERSION = "0.3.3"
+ANALYSIS_VERSION = "0.3.4"
 
 
 @dataclass(frozen=True)
@@ -191,6 +191,17 @@ def hash_session_inputs(records: list[SessionRecord], workers: int = 1) -> dict[
     return hashes
 
 
+def _masks_changed_since_matching(match_log_path: Path, input_sha256: dict[str, dict[str, str]]) -> list[str]:
+    """Name the sessions whose mask is not the one that was matched, as far as that was recorded."""
+
+    fingerprint = json.loads(match_log_path.read_text(encoding="utf-8")).get("run_fingerprint") or {}
+    matched = fingerprint.get("mask_hashes") or {}
+    return [
+        session_id for session_id, hashes in input_sha256.items()
+        if session_id in matched and matched[session_id] != hashes["mask"]
+    ]
+
+
 def _safe_package_version(package_name: str) -> str | None:
     try:
         return metadata.version(package_name)
@@ -252,6 +263,14 @@ def _normalize_manifest_dataframe(frame: pd.DataFrame) -> pd.DataFrame:
     if "required" in output.columns:
         output["required"] = output["required"].map(lambda value: str(value).strip().lower() == "true")
     return output.sort_values("session_index").reset_index(drop=True)
+
+
+def session_manifest_matches(path: Path, records: list[SessionRecord]) -> bool:
+    """Whether a saved ``session_manifest_resolved.csv`` describes exactly these sessions."""
+
+    expected = _normalize_manifest_dataframe(_manifest_dataframe(records))
+    saved = _normalize_manifest_dataframe(pd.read_csv(path, dtype={"session_id": str}))
+    return list(saved.columns) == list(expected.columns) and saved.equals(expected)
 
 
 def _elapsed_days_lookup(records: list[SessionRecord]) -> dict[str, int]:
@@ -722,12 +741,6 @@ def _policy_analysis(
             how="left",
             validate="one_to_one",
         )
-        residual_table = residual_table.merge(
-            residual_summary.loc[:, ["roi_id", "track_uid", "cluster_id", "match_policy"]],
-            on="roi_id",
-            how="left",
-            validate="many_to_one",
-        )
     else:
         metrics_table = compute_log_ratio_metrics(
             complete_table, epsilon=epsilon, baseline_day=baseline_day,
@@ -1010,19 +1023,17 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
     required_days = [int(record.session_index) for record in required_manifest_records]
     match_paths = _load_match_dir(match_dir)
 
-    expected_manifest = _normalize_manifest_dataframe(_manifest_dataframe(manifest_records))
-    match_manifest = _normalize_manifest_dataframe(pd.read_csv(match_paths["session_manifest_resolved"]))
-    expected_columns = [
-        "session_index",
-        "session_id",
-        "acquisition_date",
-        "mask_path",
-        "red_image_path",
-        "green_image_path",
-        "required",
-    ]
-    if list(match_manifest.columns) != expected_columns or not match_manifest.equals(expected_manifest):
+    if not session_manifest_matches(match_paths["session_manifest_resolved"], manifest_records):
         raise ValueError("The resolved manifest in match_dir does not match the provided manifest.")
+
+    # Hashed before measuring: a file replaced meanwhile then no longer matches on resume.
+    input_sha256 = hash_session_inputs(manifest_records, workers)
+    changed_masks = _masks_changed_since_matching(match_paths["run_log"], input_sha256)
+    if changed_masks:
+        raise ValueError(
+            f"The masks of {', '.join(changed_masks)} changed after matching, so the matched labels "
+            "no longer describe them. Run the matching again first."
+        )
 
     output_root = Path(config.output_root).expanduser().resolve() if config.output_root else get_dataset_analysis_dir(config.dataset)
     output_root.mkdir(parents=True, exist_ok=True)
@@ -1054,8 +1065,6 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
     qc_config = config.segmentation_qc()
     trajectory_config = config.trajectory_eligibility()
 
-    # Hashed before measuring: a file replaced meanwhile then no longer matches on resume.
-    input_sha256 = hash_session_inputs(manifest_records, workers)
     measurements = measure_sessions(manifest_records, workers)
     session_population = extract_session_population(
         required_manifest_records,
@@ -1177,8 +1186,15 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
     residual_table = residual_all_observed.merge(
         complete_ids, on=["match_policy", "roi_id", "day"], how="inner", validate="one_to_one"
     )
+    # ROI numbers repeat between policies, so each summary row names its policy and track.
     residual_summary = pd.concat(
-        [summarize_residual_sign_changes(group) for _, group in residual_table.groupby("match_policy", sort=False)],
+        [
+            summarize_residual_sign_changes(group).merge(
+                group[["roi_id", "track_uid", "cluster_id", "match_policy"]].drop_duplicates(),
+                on="roi_id", how="left", validate="one_to_one",
+            )
+            for _, group in residual_table.groupby("match_policy", sort=False)
+        ],
         ignore_index=True,
     ) if not residual_table.empty else pd.DataFrame()
     primary_final_residuals = residual_table.loc[
@@ -1524,6 +1540,7 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
         "manifest_sha256": _sha256_file(Path(config.manifest).resolve()),
         "input_sha256": input_sha256,
         "match_run_log_sha256": _sha256_file(match_paths["run_log"]),
+        "match_roi_features_sha256": _sha256_file(match_paths["roi_features"]),
         "match_tracks_sha256": {
             policy: _sha256_file(match_paths[f"tracks_{policy}"]) for policy in requested_policies
         },
@@ -1537,6 +1554,7 @@ def run_daywise_matched_roi_pipeline(config: DaywiseMatchedPipelineConfig, *, wo
         "total_duration_hms": format_duration_seconds(total_duration_seconds),
         "row_counts": row_counts,
         "output_paths": output_paths,
+        "output_tables": ["session_manifest_resolved.csv", *output_tables],
     }
     (output_dir / "run_log.json").write_text(json.dumps(run_log_payload, indent=2, sort_keys=True), encoding="utf-8")
 

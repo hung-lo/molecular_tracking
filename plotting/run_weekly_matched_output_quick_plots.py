@@ -25,6 +25,7 @@ for _import_dir in (
 from project_cli import add_project_selector, resolve_analysis_selection
 from project_config import validate_output_path, is_relative_to
 from roi_log_ratio_analysis import (
+    choose_population_table,
     decide_ranking_population,
     has_usable_day0_baseline,
     select_ranked_roi_days,
@@ -39,6 +40,8 @@ from run_daywise_green_red_linear_fit_summary import (
     plot_daywise_scatter_summary,
     plot_fit_parameter_summary,
 )
+
+ALL_OBSERVED_METRICS_NAME = "matched_roi_log_ratio_metrics_all_observed.csv"
 
 
 def format_duration_seconds(duration_seconds: float) -> str:
@@ -116,19 +119,6 @@ def _first_existing_path(analysis_dir: Path, *names: str) -> Path:
             return candidate
     expected = ", ".join(names)
     raise FileNotFoundError(f"None of the expected input tables were found in {analysis_dir}: {expected}")
-
-
-def _first_nonempty_metrics_path(analysis_dir: Path, *names: str) -> Path:
-    existing = [analysis_dir / name for name in names if (analysis_dir / name).is_file()]
-    if not existing:
-        raise FileNotFoundError(f"None of the expected input tables were found in {analysis_dir}: {', '.join(names)}")
-    for candidate in existing:
-        try:
-            if not pd.read_csv(candidate, nrows=1).empty:
-                return candidate
-        except pd.errors.EmptyDataError:
-            continue
-    return existing[0]
 
 
 def _read_window_selection(analysis_dir: Path) -> tuple[dict[str, object] | None, str]:
@@ -288,7 +278,9 @@ def _annotate_rank_table(table: pd.DataFrame, provenance: dict[str, object]) -> 
     return output
 
 
-def _population_title(analysis_dir: Path) -> str:
+def _population_title(analysis_dir: Path, metrics_path: Path) -> str:
+    if metrics_path.name == ALL_OBSERVED_METRICS_NAME:
+        return "ROI population summaries (all observed ROIs before QC; no track is complete)"
     run_log = analysis_dir / "run_log.json"
     if run_log.is_file():
         try:
@@ -364,22 +356,30 @@ def build_quick_plots(
         if start_date is None:
             raise ValueError("No reference-date metadata was found; pass --start-date for this legacy output.")
     log_message(run_start_seconds, f"Starting matched ROI quick plots | analysis_dir={analysis_dir}")
-    metrics_path = _first_nonempty_metrics_path(
+    metrics_path, qc_rejected_all = choose_population_table(
         analysis_dir,
-        "matched_roi_metrics_primary_final.csv",
-        "weekly_matched_roi_log_ratio_metrics_complete.csv",
-        "matched_roi_log_ratio_metrics_complete.csv",
-        "matched_roi_log_ratio_metrics_all_observed.csv",
+        (
+            "matched_roi_metrics_primary_final.csv",
+            "weekly_matched_roi_log_ratio_metrics_complete.csv",
+            "matched_roi_log_ratio_metrics_complete.csv",
+            ALL_OBSERVED_METRICS_NAME,
+        ),
+        policy,
     )
+    if qc_rejected_all:
+        log_message(run_start_seconds, "No track passed QC; the ROI population plots stay empty")
     fit_population_path = analysis_dir / "matched_session_population_roi_metrics.csv"
     if not fit_population_path.is_file():
         fit_population_path = metrics_path
-    residuals_path = _first_nonempty_metrics_path(
+    residuals_path, _ = choose_population_table(
         analysis_dir,
-        "matched_roi_metrics_primary_final_with_green_red_fit_residuals.csv",
-        "weekly_matched_roi_metrics_with_green_red_fit_residuals.csv",
-        "matched_roi_metrics_with_green_red_fit_residuals.csv",
-        "matched_roi_metrics_with_session_normalized_residuals_all_observed.csv",
+        (
+            "matched_roi_metrics_primary_final_with_green_red_fit_residuals.csv",
+            "weekly_matched_roi_metrics_with_green_red_fit_residuals.csv",
+            "matched_roi_metrics_with_green_red_fit_residuals.csv",
+            "matched_roi_metrics_with_session_normalized_residuals_all_observed.csv",
+        ),
+        policy,
     )
     fit_summary_path = _first_existing_path(
         analysis_dir,
@@ -412,14 +412,14 @@ def build_quick_plots(
         output_path=output_dir / "population_longitudinal_summary.png",
         start_date=start_date,
         include_traces=False,
-        population_title=_population_title(analysis_dir),
+        population_title=_population_title(analysis_dir, metrics_path),
     )
     plot_population_summary(
         roi_metrics=metrics_table,
         output_path=output_dir / "population_longitudinal_summary_with_traces.png",
         start_date=start_date,
         include_traces=True,
-        population_title=_population_title(analysis_dir),
+        population_title=_population_title(analysis_dir, metrics_path),
     )
     plot_daywise_scatter_summary(
         roi_metrics=fit_population,
@@ -439,7 +439,10 @@ def build_quick_plots(
     window_tracks_path = analysis_dir / "matched_roi_tracks_longest_supported_window.csv"
     saved_window_metrics = None
     saved_window_tracks = None
-    if window_selection and window_selection.get("status") == "valid":
+    if qc_rejected_all and ranking_population == "auto":
+        # The window table is not filtered by QC, so it would rank the rejected tracks.
+        window_problem = "no_track_passed_qc"
+    elif window_selection and window_selection.get("status") == "valid":
         try:
             if window_metrics_path.is_file():
                 saved_window_metrics = _filter_table_by_policy(

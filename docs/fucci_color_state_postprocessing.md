@@ -35,7 +35,12 @@ ROIs, does not stop the run. It keeps its rows with empty scores,
 `fit_status=not_estimable` and the reason, is listed under `warnings` in
 `run_manifest.json`, and is left out of the complete-case PCA. Trajectory eligibility
 counts it as a missing session. Building the Dead reference stays strict and names the
-session, because leaving one out would change the frozen scale.
+session, because leaving one out would change the frozen scale. For the same reason it
+stops when a required session has no ROIs, or when two runs contain the same session of
+the same mouse.
+
+Optional sessions (`required=false`) have no native ROI table, so they cannot be fit. Their
+matched observations keep their rows with the reason `optional_session_not_scored`.
 
 ## Dead reference and states
 
@@ -92,8 +97,11 @@ For a non-canonical copied output, add `--run-dir /path/to/master_run`.
 Events are detected from compressed core-state sequences, so
 `middle -> low_transition -> low` is one middle-to-low entry. The full aligned
 table retains all observations; default summaries and plots use the first event
-of each direction per ROI. Both elapsed-day and session-index coordinates are
-exported.
+of each direction per ROI. The table has both the elapsed-day and the session offset
+of every observation. The averages are saved once per offset, because with uneven
+imaging days the same number of days can be a different number of sessions:
+`<direction>_event_summary.csv` by days and `<direction>_event_summary_by_session.csv`
+by sessions. `--event-axis` chooses which one is plotted.
 
 ## Outputs and provenance
 
@@ -111,7 +119,8 @@ same observations.
 
 `--overwrite` only replaces an earlier output of the same tool. Inside a master run,
 color-state output has to be a folder below `postprocess/`. The earlier output stays in
-place until the new one is complete.
+place until the new one is complete. State analysis only replaces the files it writes itself,
+so your own files in `trajectory/`, `pca/`, `events/` and `plots/` stay.
 
 If no track has a usable score in every fitted session, PCA is skipped with a warning and
 the reason is written to `pca/color_z_pca_run_log.json`. Trajectories and events are still

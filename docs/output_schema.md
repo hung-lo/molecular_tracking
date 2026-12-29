@@ -56,5 +56,5 @@ Empty files keep the same headers as populated files.
 - `postprocess/fucci_color_state/normalization/color_state_session_fits.csv`: per-session native-population modal fits and diagnostics.
 - `postprocess/fucci_color_state/trajectory/`: color-Z eligibility and NaN-preserving trajectory matrices.
 - `postprocess/fucci_color_state/pca/`: complete-case NumPy SVD scores, loadings, and explained variance.
-- `postprocess/fucci_color_state/events/`: hysteretic middle-to-low/high entry events and event-aligned summaries.
+- `postprocess/fucci_color_state/events/`: hysteretic middle-to-low/high entry events and event-aligned summaries by elapsed days and by session.
 - `postprocess/fucci_color_state/run_manifest.json`: source hashes, reference hash, settings, and output provenance.

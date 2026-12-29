@@ -26,6 +26,7 @@ from shared_raw_space_group_panel import (
 )
 
 from roi_log_ratio_analysis import (
+    choose_population_table,
     attach_roi_size_metrics,
     add_day0_normalized_column,
     apply_channel_dark_correction,
@@ -1128,3 +1129,28 @@ def test_write_run_log_includes_stage_durations_seconds(tmp_path: Path) -> None:
 
     payload = json.loads((tmp_path / "run_log.json").read_text(encoding="utf-8"))
     assert payload["stage_durations_seconds"] == stage_durations_seconds
+
+
+def test_wide_table_keeps_rois_and_channels_without_values() -> None:
+    table = pd.DataFrame({
+        "roi_id": [1, 1, 2, 2], "day": 0, "image": "s0", "channel": ["red", "green"] * 2,
+        "mean_intensity_corrected": [5.0, np.nan, np.nan, np.nan],
+    })
+    wide = wide_table_from_long_table(table)
+    assert wide["roi_id"].tolist() == [1, 2]
+    assert wide["red"].tolist()[0] == 5.0
+    assert wide["green"].isna().all() and np.isnan(wide["red"][1])
+
+
+def test_population_table_falls_back_only_when_no_track_was_complete(tmp_path: Path) -> None:
+    names = ("final.csv", "complete.csv", "all_observed.csv")
+    final, complete, observed = (tmp_path / name for name in names)
+    for path, policies in ((final, []), (complete, ["graph"]), (observed, ["graph", "high"])):
+        pd.DataFrame({"match_policy": policies, "roi_id": 1}).to_csv(path, index=False)
+    assert choose_population_table(tmp_path, names, "graph") == (final, True)
+    assert choose_population_table(tmp_path, names, "high") == (observed, False)
+    pd.DataFrame(columns=["match_policy", "roi_id"]).to_csv(complete, index=False)
+    assert choose_population_table(tmp_path, names, "graph") == (observed, False)
+    pd.DataFrame({"match_policy": ["high"], "roi_id": 1}).to_csv(final, index=False)
+    assert choose_population_table(tmp_path, names, "high") == (final, False)
+    assert choose_population_table(tmp_path, names, "graph") == (observed, False)

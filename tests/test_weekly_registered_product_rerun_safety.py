@@ -761,3 +761,14 @@ def test_project_mode_requires_weekly_product_metadata(tmp_path: Path, monkeypat
 
     with pytest.raises(FileNotFoundError, match="Weekly product metadata was not found"):
         run_weekly.main()
+
+
+def test_clearing_a_product_removes_a_link_but_not_its_target(tmp_path: Path) -> None:
+    source, product = tmp_path / "source.tif", tmp_path / "product"
+    product.mkdir()
+    _write_stack(source, [1, 2, 3])
+    name = weekly_product.PUBLISHED_WEEKLY_PRODUCT_GLOBS[0].replace("*", "week1")
+    (product / name).symlink_to(source)
+    assert weekly_product.clear_published_weekly_product(product)
+    assert source.is_file()
+    assert not (product / name).is_symlink()

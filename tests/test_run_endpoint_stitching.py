@@ -9,8 +9,8 @@ import sys
 import pandas as pd
 import pytest
 
-from endpoint_evaluator import detect_endpoint_events, search_endpoint_candidates, classify_endpoint_events
-from run_endpoint_stitching import _manual_manifest, _prepare_output, run_endpoint_stitching
+from endpoint_evaluator import evaluate_daywise_tracking, detect_endpoint_events, search_endpoint_candidates, classify_endpoint_events
+from run_endpoint_stitching import _clear_previous_outputs, _manual_manifest, run_endpoint_stitching
 from test_endpoint_stitcher import stitch_fixture
 
 
@@ -79,7 +79,7 @@ def test_overwrite_cleans_all_policy_specific_derived_tracks(tmp_path) -> None:
     output.mkdir()
     for policy in ("graph", "balanced", "high"):
         (output / f"tracks_{policy}_stitched.csv").write_text("stale")
-    _prepare_output(output, overwrite=True, policy="balanced")
+    _clear_previous_outputs(output)
     assert not list(output.glob("tracks_*_stitched.csv"))
 
 
@@ -111,3 +111,23 @@ def test_manual_manifest_is_full_and_independent_of_panel_cap() -> None:
     full = _manual_manifest(assignments, pd.DataFrame())
     assert len(full) == 3
     assert full["review_sample_reason"].eq("").all()
+
+
+def test_failed_evaluation_keeps_the_manual_labels(tmp_path) -> None:
+    sessions, features, transforms, tracks = stitch_fixture()
+    match_dir, output = tmp_path / "match", tmp_path / "evaluation"
+    match_dir.mkdir()
+    sessions.to_csv(match_dir / "session_manifest_resolved.csv", index=False)
+    features.to_csv(match_dir / "roi_features.csv", index=False)
+    transforms.to_csv(match_dir / "pairwise_transforms.csv", index=False)
+    tracks.to_csv(match_dir / "tracks_graph.csv", index=False)
+    pd.DataFrame(columns=["source_track_uid", "target_track_uid"]).to_csv(match_dir / "track_edges_graph.csv", index=False)
+    (match_dir / "run_log.json").write_text(json.dumps({"spacing": {"z_um": 1, "y_um": 1, "x_um": 1}}))
+    (output / "review_panels").mkdir(parents=True)
+    labels = output / "endpoint_classification.csv"
+    labels.write_text("endpoint_id,manual_class\ne1,true_dropout\n")
+    (output / "review_panels" / "notes.txt").write_text("mine")
+    with pytest.raises(FileNotFoundError, match="State CSV"):
+        evaluate_daywise_tracking(match_dir, output, state_csv=tmp_path / "missing.csv", overwrite=True)
+    assert labels.read_text() == "endpoint_id,manual_class\ne1,true_dropout\n"
+    assert (output / "review_panels" / "notes.txt").read_text() == "mine"

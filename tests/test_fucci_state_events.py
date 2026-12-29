@@ -57,3 +57,18 @@ def test_events_skip_observations_that_failed_geometry_qc() -> None:
     aligned = build_event_aligned_observations(checked, events)
     assert aligned["eclipse_z"].notna().tolist() == [True, False, True, True]
     assert detect_middle_entry_events(checked, min_usable_sessions=4).empty
+
+
+def test_event_summary_pools_all_events_at_the_same_offset_of_its_axis() -> None:
+    # Both tracks enter Low; 7 days later is one session away for one and two for the other.
+    first = _observations([0, -3, -3]).assign(elapsed_days=[0, 3, 10])
+    second = _observations([0, -3, -4, -5]).assign(track_uid="track2", elapsed_days=[0, 3, 8, 10])
+    observations = pd.concat([first, second], ignore_index=True)
+    events = detect_middle_entry_events(observations, min_usable_sessions=2)
+    aligned = build_event_aligned_observations(observations, events)
+    by_day = summarize_event_aligned_observations(aligned, axis="elapsed_days", events=events).set_index("relative_elapsed_days")
+    by_session = summarize_event_aligned_observations(aligned, axis="session_index", events=events).set_index("relative_session_index")
+    assert by_day.index.tolist() == [-3, 0, 5, 7]
+    assert by_day["n_events_contributing"].tolist() == [2, 2, 1, 2]
+    assert by_session.index.tolist() == [-1, 0, 1, 2]
+    assert by_session["n_events_contributing"].tolist() == [2, 2, 2, 1]

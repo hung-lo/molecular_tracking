@@ -86,6 +86,18 @@ MATCHING_TABLES = (
 )
 REGISTRATION_TABLES = ("pairwise_registration_qc.csv", "pairwise_registration_identity_conflicts.csv")
 CANDIDATE_TABLE = "pairwise_candidates.csv"
+# Written later, from the tables above, by the graph runner and the master pipeline.
+GRAPH_OUTPUTS = (
+    "pairwise_matches_graph.csv", "pairwise_summary_graph.csv", "tracks_graph.csv",
+    "cycle_consistency_graph.csv", "cycle_edge_checks_graph.csv", "track_edges_graph.csv",
+    "track_length_summary_graph.csv", "graph_match_changes.csv",
+    "pairwise_matches_graph_agreement.csv", "accepted_graph_edges_with_agreement.csv",
+    "tracks_graph_base.csv", "tracks_graph_agreement.csv", "graph_affine_agreement_track_summary.csv",
+)
+REGISTRATION_REVIEW_COLUMNS = (
+    "identity_warnings", "final_cycle_triangles", "final_cycle_supports_old",
+    "final_cycle_supports_new", "identity_review_suggested",
+)
 PAIRWISE_SUMMARY_COLUMNS = [
     "day_a",
     "day_b",
@@ -773,12 +785,14 @@ def _remove_superseded_outputs(output_dir: Path) -> None:
     """Drop earlier-run files that an overwrite would otherwise leave behind.
 
     Registration tables and transforms are only written by the image-registration
-    modes, so a later ``legacy`` run would pick up the old ones. The run log is
+    modes, so a later ``legacy`` run would pick up the old ones. The candidate table is
+    optional, and the graph tables come from a later step, so both would describe the
+    earlier matching. The run log is
     written last; removing it first keeps an interrupted overwrite from passing
     the resume check.
     """
 
-    for name in ("run_log.json", *REGISTRATION_TABLES):
+    for name in ("run_log.json", *REGISTRATION_TABLES, CANDIDATE_TABLE, *GRAPH_OUTPUTS):
         (output_dir / name).unlink(missing_ok=True)
     for transform_path in (output_dir / TRANSFORM_FOLDER).glob("pair_*.npz"):
         transform_path.unlink()
@@ -826,8 +840,14 @@ def _existing_output_matches(
     return current == expected_fingerprint
 
 
-def _missing_outputs(output_dir: Path, *, registration_mode: str, save_candidates: bool) -> list[str]:
-    """Name the requested files that a finished output directory does not have."""
+def _missing_outputs(
+    output_dir: Path,
+    *,
+    session_pairs: list[tuple[str, str]],
+    registration_mode: str,
+    save_candidates: bool,
+) -> list[str]:
+    """Name the requested results that a finished output directory does not have."""
 
     names = list(MATCHING_TABLES)
     if save_candidates:
@@ -837,9 +857,17 @@ def _missing_outputs(output_dir: Path, *, registration_mode: str, save_candidate
     missing = [name for name in names if not (output_dir / name).is_file()]
     if registration_mode != "legacy" and REGISTRATION_TABLES[0] not in missing:
         try:
-            registration_qc = pd.read_csv(output_dir / REGISTRATION_TABLES[0])
-        except pd.errors.EmptyDataError:  # written for a run without session pairs
-            return missing
+            registration_qc = pd.read_csv(
+                output_dir / REGISTRATION_TABLES[0], dtype={"day_a": str, "day_b": str})
+        except pd.errors.EmptyDataError:  # as written for a run without session pairs
+            registration_qc = pd.DataFrame(columns=["day_a", "day_b", *REGISTRATION_REVIEW_COLUMNS])
+        missing.extend(
+            f"{REGISTRATION_TABLES[0]} column {column}"
+            for column in REGISTRATION_REVIEW_COLUMNS if column not in registration_qc)
+        checked_pairs = set(zip(registration_qc["day_a"], registration_qc["day_b"]))
+        missing.extend(
+            f"registration QC of {day_a} and {day_b}"
+            for day_a, day_b in session_pairs if (day_a, day_b) not in checked_pairs)
         for row in registration_qc.itertuples(index=False):
             if row.selected_registration_stage == "legacy":
                 continue
@@ -918,10 +946,17 @@ def run_daywise_roi_matching(
     )
     input_discovery_seconds = time.perf_counter() - stage_start_seconds
 
+    ordered_sessions = [record.session_id for record in records]
+    session_pairs = [
+        (session_a, session_b, pair_gap)
+        for index_a, session_a in enumerate(ordered_sessions)
+        for pair_gap, session_b in enumerate(ordered_sessions[index_a + 1:index_a + max_pair_gap + 1], start=1)
+    ]
     if output_dir.exists():
         if resume and _existing_output_matches(output_dir, fingerprint):
             missing = _missing_outputs(
-                output_dir, registration_mode=registration_mode, save_candidates=save_candidates)
+                output_dir, session_pairs=[(day_a, day_b) for day_a, day_b, _ in session_pairs],
+                registration_mode=registration_mode, save_candidates=save_candidates)
             if not missing:
                 return output_dir
             print(f"Existing matching output is incomplete; matching again. Missing: {', '.join(missing)}", flush=True)
@@ -946,12 +981,6 @@ def run_daywise_roi_matching(
     resolved_manifest.to_csv(output_dir / "session_manifest_resolved.csv", index=False)
 
     stage_start_seconds = time.perf_counter()
-    ordered_sessions = [record.session_id for record in records]
-    session_pairs = [
-        (session_a, session_b, pair_gap)
-        for index_a, session_a in enumerate(ordered_sessions)
-        for pair_gap, session_b in enumerate(ordered_sessions[index_a + 1:index_a + max_pair_gap + 1], start=1)
-    ]
     cache = ResultCache(cache_dir) if cache_dir is not None else None
     session_keys: dict[str, dict[str, object]] = {}
     pair_keys: dict[tuple[str, str], dict[str, object]] = {}

@@ -5,6 +5,7 @@ import json
 
 import numpy as np
 import pandas as pd
+import pytest
 import tifffile
 
 from affine_overlap_matcher import AffineOverlapParams, VoxelSpacing
@@ -293,3 +294,28 @@ def test_track_attrition_does_not_change_native_session_fit(tmp_path: Path) -> N
     assert len(all_rows) == 5
     assert len(complete_rows) == 4
     assert len(population) == 6
+
+
+def test_two_policies_keep_their_own_tracks_in_every_summary(tmp_path: Path) -> None:
+    manifest_path, match_dir = _build_dataset(tmp_path)
+    output = run_daywise_matched_roi_pipeline(DaywiseMatchedPipelineConfig(
+        dataset=str(tmp_path), manifest=str(manifest_path), match_dir=str(match_dir),
+        output_root=str(tmp_path / "out"), policies=("high", "balanced"), green_dark=0, red_dark=0,
+    ))
+    summary = pd.read_csv(output / "matched_roi_residual_sign_change_summary.csv")
+    assert summary.groupby("match_policy")["track_uid"].nunique().to_dict() == {"balanced": 3, "high": 3}
+    sensitivity = pd.read_csv(output / "matched_roi_metrics_with_complete_track_fit_residuals_sensitivity.csv")
+    assert {"track_uid", "cluster_id", "match_policy"}.issubset(sensitivity.columns)
+    assert not [column for column in sensitivity if column.endswith(("_x", "_y"))]
+
+
+def test_extraction_refuses_masks_changed_after_matching(tmp_path: Path) -> None:
+    manifest_path, match_dir = _build_dataset(tmp_path)
+    path = tmp_path / "20260512_mask.tif"
+    mask = tifffile.imread(path)
+    tifffile.imwrite(path, np.where(mask == 1, 2, np.where(mask == 2, 1, mask)).astype(np.uint16))
+    config = DaywiseMatchedPipelineConfig(
+        dataset=str(tmp_path), manifest=str(manifest_path), match_dir=str(match_dir), output_root=str(tmp_path / "out"))
+    with pytest.raises(ValueError, match="masks of 20260512 changed after matching"):
+        run_daywise_matched_roi_pipeline(config)
+    assert not (tmp_path / "out").exists()

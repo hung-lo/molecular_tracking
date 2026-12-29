@@ -6,7 +6,6 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-import shutil
 import sys
 from typing import Any
 
@@ -19,7 +18,7 @@ for _path in (_ROOT, _ROOT / "postprocessing", _ROOT / "plotting"):
         sys.path.insert(0, str(_path))
 
 from plotting.fucci_color_state_plots import plot_comparison_distributions, plot_comparison_modal_fits, plot_comparison_state_percentages
-from fucci_run_io import is_filesystem_root, require_replaceable_output
+from fucci_run_io import is_filesystem_root, read_session_table, require_replaceable_output, staged_output
 
 
 COMPARISON_SCHEMA_VERSION = "fucci_color_state_comparison_v1"
@@ -75,10 +74,11 @@ def compare_color_state_runs(
     for index, directory in enumerate(inputs):
         log = json.loads((directory / "run_manifest.json").read_text(encoding="utf-8"))
         label = _label(directory, log, index, labels)
-        native_scored = pd.read_csv(directory / "normalization/session_population_eclipse_state.csv")
-        occupancy = pd.read_csv(directory / "normalization/eclipse_state_occupancy_by_session.csv")
-        fits = pd.read_csv(directory / "normalization/color_state_session_fits.csv")
-        occupancy = occupancy.merge(fits[["session_id", "session_index"]], on="session_id", how="left", validate="one_to_one")
+        native_scored = read_session_table(directory / "normalization/session_population_eclipse_state.csv")
+        occupancy = read_session_table(directory / "normalization/eclipse_state_occupancy_by_session.csv")
+        fits = read_session_table(directory / "normalization/color_state_session_fits.csv")
+        # The occupancy table has its own session_index; use the one of the fits for both.
+        occupancy = occupancy.drop(columns="session_index", errors="ignore").merge(fits[["session_id", "session_index"]], on="session_id", how="left", validate="one_to_one")
         median_low = float(occupancy["pct_strong_low"].median())
         if label in overrides:
             chosen = occupancy.loc[occupancy["session_index"].eq(overrides[label])]
@@ -94,23 +94,22 @@ def compare_color_state_runs(
         if not overwrite:
             raise FileExistsError(f"Comparison output already exists: {output}; use --overwrite")
         require_replaceable_output(output, "run_log.json", "schema_version", COMPARISON_SCHEMA_VERSION)
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
-    distribution_tables = [(run["label"], run["native_scored"]) for run in runs]
-    plot_comparison_distributions(distribution_tables, output / "comparison_color_z_distributions.png")
-    plot_comparison_modal_fits([(run["label"], run["native_scored"].loc[run["native_scored"]["session_id"].astype(str).eq(str(run["chosen"]["session_id"]))], run["fit"]) for run in runs], output / "comparison_green_red_sd_zones.png")
+    with staged_output(output) as staging:
+        distribution_tables = [(run["label"], run["native_scored"]) for run in runs]
+        plot_comparison_distributions(distribution_tables, staging / "comparison_color_z_distributions.png")
+        plot_comparison_modal_fits([(run["label"], run["native_scored"].loc[run["native_scored"]["session_id"].astype(str).eq(str(run["chosen"]["session_id"]))], run["fit"]) for run in runs], staging / "comparison_green_red_sd_zones.png")
 
-    occupancy_rows = []
-    for run in runs:
-        selected = run["occupancy"].loc[run["occupancy"]["session_id"].astype(str).eq(str(run["chosen"]["session_id"]))].iloc[0]
-        for state in ("strong_low", "low_transition", "middle", "high_transition", "strong_high"):
-            occupancy_rows.append({"label": run["label"], "session_id": selected["session_id"], "session_index": selected["session_index"], "color_state_bin": state, "count": selected[f"n_{state}"], "percentage": selected[f"pct_{state}"]})
-    occupancy_table = pd.DataFrame(occupancy_rows)
-    occupancy_table.to_csv(output / "comparison_session_state_occupancy.csv", index=False)
-    plot_comparison_state_percentages(occupancy_table, output / "comparison_state_bin_percentages.png")
-    chosen_sessions = {run["label"]: {"session_id": str(run["chosen"]["session_id"]), "session_index": int(run["chosen"]["session_index"]), "strong_low_percentage": float(run["chosen"]["pct_strong_low"])} for run in runs}
-    result = {"schema_version": COMPARISON_SCHEMA_VERSION, "representative_sessions": chosen_sessions, "native_observation_counts": {run["label"]: int(len(run["native_scored"])) for run in runs}}
-    (output / "run_log.json").write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
+        occupancy_rows = []
+        for run in runs:
+            selected = run["occupancy"].loc[run["occupancy"]["session_id"].astype(str).eq(str(run["chosen"]["session_id"]))].iloc[0]
+            for state in ("strong_low", "low_transition", "middle", "high_transition", "strong_high"):
+                occupancy_rows.append({"label": run["label"], "session_id": selected["session_id"], "session_index": selected["session_index"], "color_state_bin": state, "count": selected[f"n_{state}"], "percentage": selected[f"pct_{state}"]})
+        occupancy_table = pd.DataFrame(occupancy_rows)
+        occupancy_table.to_csv(staging / "comparison_session_state_occupancy.csv", index=False)
+        plot_comparison_state_percentages(occupancy_table, staging / "comparison_state_bin_percentages.png")
+        chosen_sessions = {run["label"]: {"session_id": str(run["chosen"]["session_id"]), "session_index": int(run["chosen"]["session_index"]), "strong_low_percentage": float(run["chosen"]["pct_strong_low"])} for run in runs}
+        result = {"schema_version": COMPARISON_SCHEMA_VERSION, "representative_sessions": chosen_sessions, "native_observation_counts": {run["label"]: int(len(run["native_scored"])) for run in runs}}
+        (staging / "run_log.json").write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
     return result
 
 

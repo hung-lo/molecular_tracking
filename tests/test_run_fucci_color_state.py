@@ -234,3 +234,30 @@ def test_state_analysis_skips_pca_when_no_session_could_be_fitted(tmp_path: Path
         log = run_state_analysis(output, event_min_sessions=2)
     assert log["row_counts"]["complete_cases"] == 0
     assert log["row_counts"]["entry_events"] == 0
+
+
+def test_state_analysis_replaces_only_its_own_files_and_only_when_it_succeeds(tmp_path: Path, monkeypatch) -> None:
+    root, reference = _master_run(tmp_path)
+    run_color_state(root, reference)
+    output = root / "postprocess/fucci_color_state"
+    run_state_analysis(output, event_min_sessions=2)
+    (output / "events/manual_annotations.csv").write_text("mine")
+    before = {path: path.read_bytes() for path in sorted(output.rglob("*")) if path.is_file()}
+
+    with pytest.raises(ValueError, match="event_min_sessions must be at least 1"):
+        run_state_analysis(output, event_min_sessions=0, overwrite=True)
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("disk full")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("run_fucci_state_analysis.plot_event_summary", fail)
+        with pytest.raises(RuntimeError, match="disk full"):
+            run_state_analysis(output, event_min_sessions=2, overwrite=True)
+    assert {path: path.read_bytes() for path in sorted(output.rglob("*")) if path.is_file()} == before
+
+    log = run_state_analysis(output, event_min_sessions=3, overwrite=True)
+    assert log["events"]["min_usable_sessions"] == 3
+    assert json.loads((output / "state_analysis_run_log.json").read_text())["events"]["min_usable_sessions"] == 3
+    assert (output / "events/manual_annotations.csv").read_text() == "mine"
+    assert not list(output.glob(".state_analysis_partial*"))

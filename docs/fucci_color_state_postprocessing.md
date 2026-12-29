@@ -112,5 +112,10 @@ same observations.
 `--overwrite` only replaces an earlier output of the same tool. Inside a master run,
 color-state output has to be a folder below `postprocess/`. The earlier output stays in
 place until the new one is complete.
+
+If no track has a usable score in every fitted session, PCA is skipped with a warning and
+the reason is written to `pca/color_z_pca_run_log.json`. Trajectories and events are still
+saved.
+
 The trajectory/PCA filenames retain `color_z` during this transition, but their
 feature column and public scored coordinate are `eclipse_z`.

@@ -189,12 +189,29 @@ def run_state_analysis(
         matrices[key].to_csv(trajectory_dir / filename, index=False)
 
     complete_raw = matrices["complete_raw"]
-    pca_result = compute_color_z_pca(complete_raw, pca_session_ids)
-    pca_tables = pca_output_tables(pca_result, fits)
+    n_complete = int(len(complete_raw)) if pca_session_ids else 0
+    pca_plots = {name: color_dir / f"plots/{name}.png" for name in ("pca_pc1_pc2", "pca_loadings_vs_elapsed_days")}
+    pca_skipped_reason = None
+    if n_complete:
+        pca_tables = pca_output_tables(compute_color_z_pca(complete_raw, pca_session_ids), fits)
+    else:
+        pca_tables = {}
+        pca_skipped_reason = f"no track has a usable score in all {len(pca_session_ids)} fitted sessions"
+        warnings.warn(
+            f"PCA skipped: {pca_skipped_reason}. Trajectories and events are still saved. "
+            "trajectory/color_z_trajectory_missingness_by_session.csv shows which sessions lose the most tracks.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        for path in pca_plots.values():  # do not leave figures from an earlier analysis
+            path.unlink(missing_ok=True)
     for key, filename in (("scores", "color_z_pca_scores.csv"), ("loadings", "color_z_pca_loadings.csv"), ("explained_variance", "color_z_pca_explained_variance.csv"), ("centering_summary", "color_z_pca_complete_case_centering_summary.csv")):
-        pca_tables[key].to_csv(pca_dir / filename, index=False)
+        if key in pca_tables:
+            pca_tables[key].to_csv(pca_dir / filename, index=False)
     (pca_dir / "color_z_pca_run_log.json").write_text(json.dumps({
         "schema_version": "fucci_color_z_pca_v1",
+        "status": "skipped" if pca_skipped_reason else "completed",
+        "skipped_reason": pca_skipped_reason,
         "reference_json_sha256": log.get("reference_json_sha256"),
         "reference_robust_sd_log2": log.get("reference_robust_sd_log2"),
         "feature_column": "eclipse_z",
@@ -203,11 +220,12 @@ def run_state_analysis(
         "centering": "column_mean_complete_case_population",
         "scaling": "none",
         "sign_convention": "largest_absolute_loading_positive",
-        "n_complete_cases": int(len(complete_raw)),
+        "n_complete_cases": n_complete,
         "source_color_state_run_manifest_sha256": file_sha256(log_path),
     }, indent=2, sort_keys=True), encoding="utf-8")
-    plot_pca(pca_tables["scores"], color_dir / "plots/pca_pc1_pc2.png")
-    plot_pca_loadings(pca_tables["loadings"], color_dir / "plots/pca_loadings_vs_elapsed_days.png")
+    if pca_tables:
+        plot_pca(pca_tables["scores"], pca_plots["pca_pc1_pc2"])
+        plot_pca_loadings(pca_tables["loadings"], pca_plots["pca_loadings_vs_elapsed_days"])
 
     events = detect_middle_entry_events(scored, min_usable_sessions=event_min_sessions)
     aligned = build_event_aligned_observations(scored, events)
@@ -236,9 +254,9 @@ def run_state_analysis(
         "feature_column": "eclipse_z",
         "sessions_without_fit": unfit_session_ids,
         "trajectory_eligibility": {"min_sessions": eligibility_config.min_sessions, "missing_values": "preserved_as_nan", "geometry_qc_merged": True},
-        "pca": {"centering": "complete_case_column_mean", "scaling": "none", "sign_convention": "largest_absolute_loading_positive"},
+        "pca": {"status": "skipped" if pca_skipped_reason else "completed", "skipped_reason": pca_skipped_reason, "centering": "complete_case_column_mean", "scaling": "none", "sign_convention": "largest_absolute_loading_positive"},
         "events": {"min_usable_sessions": event_min_sessions, "failed_geometry_qc": "excluded", "axis": event_axis, "window_days_for_plot": event_window_days, "all_observations_retained_in_event_table": True},
-        "row_counts": {"trajectory_eligible": int(len(eligible)), "complete_cases": int(len(complete_raw)), "entry_events": int(len(events)), "event_aligned_observations": int(len(aligned))},
+        "row_counts": {"trajectory_eligible": int(len(eligible)), "complete_cases": n_complete, "entry_events": int(len(events)), "event_aligned_observations": int(len(aligned))},
     }
     (events_dir / "run_log.json").write_text(json.dumps(analysis_log, indent=2, sort_keys=True), encoding="utf-8")
     (color_dir / "state_analysis_run_log.json").write_text(json.dumps(analysis_log, indent=2, sort_keys=True), encoding="utf-8")

@@ -237,7 +237,7 @@ def run_state_analysis(
         "sessions_without_fit": unfit_session_ids,
         "trajectory_eligibility": {"min_sessions": eligibility_config.min_sessions, "missing_values": "preserved_as_nan", "geometry_qc_merged": True},
         "pca": {"centering": "complete_case_column_mean", "scaling": "none", "sign_convention": "largest_absolute_loading_positive"},
-        "events": {"min_usable_sessions": event_min_sessions, "axis": event_axis, "window_days_for_plot": event_window_days, "all_observations_retained_in_event_table": True},
+        "events": {"min_usable_sessions": event_min_sessions, "failed_geometry_qc": "excluded", "axis": event_axis, "window_days_for_plot": event_window_days, "all_observations_retained_in_event_table": True},
         "row_counts": {"trajectory_eligible": int(len(eligible)), "complete_cases": int(len(complete_raw)), "entry_events": int(len(events)), "event_aligned_observations": int(len(aligned))},
     }
     (events_dir / "run_log.json").write_text(json.dumps(analysis_log, indent=2, sort_keys=True), encoding="utf-8")

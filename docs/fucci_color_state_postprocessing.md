@@ -105,7 +105,9 @@ reference JSON hash, fit settings, thresholds, and row counts in
 `run_manifest.json`. Input resolution is structural under the explicit run
 directory, so copied runs do not depend on stale absolute manifest paths.
 State analysis stops if a source table or color-state table changed since it was
-recorded. Observations that failed signal QC never start or support an event.
+recorded. Observations that failed signal or geometry QC never start or support an
+event, and do not count towards `--event-min-sessions`. Trajectories and PCA leave out the
+same observations.
 
 `--overwrite` only replaces an earlier output of the same tool. Inside a master run,
 color-state output has to be a folder below `postprocess/`. The earlier output stays in

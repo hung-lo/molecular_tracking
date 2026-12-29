@@ -42,3 +42,18 @@ def test_failed_observations_neither_start_nor_support_events() -> None:
     aligned = build_event_aligned_observations(observations, events)
     assert len(aligned) == 4
     assert aligned["color_z"].notna().tolist() == [True, False, False, True]
+
+
+def test_events_skip_observations_that_failed_geometry_qc() -> None:
+    observations = _observations([0, -4, 0, -4])
+    assert detect_middle_entry_events(observations, min_usable_sessions=4)["onset_session_index"].tolist() == [1, 3]
+    unevaluated = observations.assign(geometry_qc_pass=float("nan"))
+    assert detect_middle_entry_events(unevaluated, min_usable_sessions=4)["onset_session_index"].tolist() == [1, 3]
+
+    checked = observations.assign(geometry_qc_pass=[True, False, True, True])
+    events = detect_middle_entry_events(checked, min_usable_sessions=3)
+    assert events["onset_session_index"].tolist() == [3]
+    assert events["n_usable_sessions_for_track"].tolist() == [3]
+    aligned = build_event_aligned_observations(checked, events)
+    assert aligned["eclipse_z"].notna().tolist() == [True, False, True, True]
+    assert detect_middle_entry_events(checked, min_usable_sessions=4).empty
